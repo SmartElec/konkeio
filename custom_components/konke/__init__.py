@@ -4,8 +4,6 @@
 - 在集成卸载时，卸载各平台并清理数据
 - 响应配置项变更（Options Flow），进行自动重载或自定义处理
 
-注意：
-- 代码在 Windows 上编写，但最终运行在 Linux（Ubuntu/Debian）环境下兼容。
 """
 from __future__ import annotations
 
