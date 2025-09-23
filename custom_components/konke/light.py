@@ -5,7 +5,6 @@
 - 提供开关、亮度、色温、颜色等能力（视具体型号支持）
 
 说明：
-- Windows11 上编写，最终运行环境为 Linux（Ubuntu/Debian），不涉及平台相关路径操作。
 - 新版 Home Assistant 建议使用 LightEntity 与 ColorMode 表达能力。
 """
 from __future__ import annotations
