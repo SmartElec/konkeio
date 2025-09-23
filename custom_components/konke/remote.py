@@ -35,9 +35,9 @@ async def async_setup_entry(
 ) -> None:
     """基于 Config Entry 加载遥控器实体。
     实现逻辑：
-    1. 读取 host/model，并通过 pykonkeio.manager.get_device 创建设备对象。
-    2. 根据设备能力（is_support_ir / is_support_rf）分别创建 IR / RF 实体。
-    3. 实体支持标准的遥控器服务：remote.send_command / remote.learn_command。
+    1. 读取 host/model，并通过 pykonkeio.manager.get_device 创建设备对象；初次尝试 update 以尽量拿到 MAC。
+    2. 为 IR/RF 分别计算并“持久化一次”的唯一ID（优先使用 MAC；若无则回退 host），写入 ConfigEntry.data。
+    3. 创建实体时使用持久化的唯一ID，确保在设备离线/恢复、集成重载后 unique_id 不变，从根源杜绝重复实体。
     """
     from pykonkeio.manager import get_device
 
@@ -47,17 +47,35 @@ async def async_setup_entry(
     name: str = entry.title or host
 
     device = get_device(host, model)
-    # 预拉取一次状态
+    # 预拉取一次状态，尽量拿到 MAC
     try:
         await device.update()
     except Exception:  # noqa: BLE001
         _LOGGER.debug("Initial device update failed for remote, continue lazy load")
 
+    # 计算并持久化 IR/RF 的唯一ID（优先 MAC，否则回退 name 以兼容旧版）
+    base_id = getattr(device, "mac", None) or name
+    new_data = dict(entry.data)
+    changed = False
+
+    if getattr(device, "is_support_ir", False) and "uid_remote_ir" not in new_data:
+        new_data["uid_remote_ir"] = f"{base_id}:IR"
+        changed = True
+    if getattr(device, "is_support_rf", False) and "uid_remote_rf" not in new_data:
+        new_data["uid_remote_rf"] = f"{base_id}:RF"
+        changed = True
+
+    if changed:
+        # 只在首次生成时写入，后续保持不变，确保稳定
+        hass.config_entries.async_update_entry(entry, data=new_data, options=entry.options)
+
     entities: list[RemoteEntity] = []
     if getattr(device, "is_support_ir", False):
-        entities.append(KonkeRemote(device, f"{name} IR", TYPE_IR))
+        uid_ir = new_data.get("uid_remote_ir") or f"{base_id}:IR"
+        entities.append(KonkeRemote(device, f"{name} IR", TYPE_IR, uid_ir))
     if getattr(device, "is_support_rf", False):
-        entities.append(KonkeRemote(device, f"{name} RF", TYPE_RF))
+        uid_rf = new_data.get("uid_remote_rf") or f"{base_id}:RF"
+        entities.append(KonkeRemote(device, f"{name} RF", TYPE_RF, uid_rf))
 
     # --- 不为不支持 IR/RF 的设备创建占位实体，避免灯泡等设备出现多余遥控实体 ---
     if not entities:
@@ -73,26 +91,30 @@ class KonkeRemote(RemoteEntity):
     说明：
     - 一个物理设备（如 K2/MiniK Pro）可能同时支持 IR 与 RF，本类用 type 区分一个实体代表何种能力。
     - 通过实现 async_send_command/async_learn_command，配合 Home Assistant 内置服务调用。
+    - 本类的 unique_id 采用“在加载时持久化一次”的策略，由 async_setup_entry 计算并传入，后续不再改变，确保不会出现重复实体。
     """
 
-    def __init__(self, device: Any, name: str, remote_type: str) -> None:
+    def __init__(self, device: Any, name: str, remote_type: str, uid: str) -> None:
         """初始化实体。
         参数：
         - device: pykonkeio 设备实例
         - name: 实体显示名称
         - remote_type: "ir" 或 "rf"
+        - uid: 持久化唯一ID（如 "AA:BB:CC:DD:EE:FF:IR" 或 "192.168.1.50:RF"），由 async_setup_entry 决定
+        行为说明：
+        - 将唯一ID固定到 _uid，避免后续因设备属性刷新/MAC 获取变化导致唯一ID改变。
         """
         self._name = name
         self._device = device
         self._type = remote_type
+        self._uid = uid
         self._state = False
 
     # -------------------- 标识与可用性 --------------------
     @property
     def unique_id(self) -> str:
-        """返回唯一 ID（以 MAC + 类型区分）。"""
-        mac = getattr(self._device, "mac", self._name)
-        return f"{mac}:{self._type.upper()}"
+        """返回唯一 ID（固定为持久化 uid）。"""
+        return self._uid
 
     @property
     def name(self) -> str:
