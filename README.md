@@ -1,8 +1,8 @@
-# Konke 自定义集成（Config Entries + Options Flow）
+# 控客 Konke （小K）Home assistant 自定义集成组件（Config Entries + Options Flow）
 
 本仓库包含新版 Home Assistant Konke 自定义集成，采用 Config Entries（UI 配置）与 Options Flow（可选项）实现，无需在 configuration.yaml 中编写 YAML。
 
-- 适配平台：light、switch、remote（根据设备型号自动创建）
+- 适配设备：light、switch、remote（根据设备型号自动创建）
 - 安装位置：/custom_components/konke/
 
 ## 功能特性
