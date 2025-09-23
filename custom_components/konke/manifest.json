@@ -1,10 +1,10 @@
 {
   "domain": "konke",
   "name": "控客小K",
-  "version": "1.0.0",
-  "documentation": "https://github.com/jedmeng/homeassistant-konke",
+  "version": "2.0.0",
+  "documentation": "https://github.com/parkonha/konke",
   "dependencies": [],
-  "codeowners": ["@jedmeng"],
+  "codeowners": ["@parkonha"],
   "requirements": ["pykonkeio==2.1.7"],
   "iot_class": "local_polling",
   "config_flow": true
