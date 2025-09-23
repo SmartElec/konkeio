@@ -80,14 +80,27 @@ async def async_setup_entry(
     except Exception:  # noqa: BLE001
         _LOGGER.debug("Initial device update failed for light, continue lazy load")
 
-    # 计算并固定唯一ID：优先 MAC；若无则回退到 host。
-    mac = getattr(device, "mac", None)
-    if model == MODEL_K2_LIGHT and mac:
-        uid = f"{mac}:light"
-    elif mac:
-        uid = mac
+    # 计算唯一ID（优先 MAC；K2_Light 追加 :light；若无则回退 host:light），并将其持久化到 ConfigEntry
+    # 目的：
+    # - 防止因设备短暂离线导致获取不到 MAC，从而在后续重载时生成不同的 unique_id，出现重复实体（例如 light.xxx 与 light.xxx_2）
+    # - 一旦生成并持久化 uid，后续重载使用持久化的 uid，确保稳定不变
+    persisted_uid: str | None = entry.data.get("uid")
+    if persisted_uid:
+        uid = persisted_uid
+        _LOGGER.debug("Use persisted uid for light: %s (%s %s)", uid, model, host)
     else:
-        uid = f"{host}:light"
+        mac = getattr(device, "mac", None)
+        if model == MODEL_K2_LIGHT and mac:
+            uid = f"{mac}:light"
+        elif mac:
+            uid = mac
+        else:
+            uid = f"{host}:light"
+        # 将 uid 写入 ConfigEntry.data，保持 options 不变
+        new_data = dict(entry.data)
+        new_data["uid"] = uid
+        hass.config_entries.async_update_entry(entry, data=new_data, options=entry.options)
+        _LOGGER.debug("Persist new uid for light: %s (%s %s)", uid, model, host)
 
     entity = KonkeLight(device, name, model, uid)
     async_add_entities([entity])
