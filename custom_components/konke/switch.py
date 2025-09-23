@@ -37,7 +37,12 @@ async def async_setup_entry(
     entry: ConfigEntry,
     async_add_entities: AddEntitiesCallback,
 ) -> None:
-    """基于 Config Entry 加载开关实体。"""
+    """基于 Config Entry 加载开关实体。
+    实现逻辑（加固 unique_id 稳定性）：
+    1. 仅在 K1/K2/MiniK 与电源排插型号上加载本平台。
+    2. 首次加载时尝试更新设备以获取 MAC；计算“唯一ID基准”uid_switch_base（优先 MAC，回退 host），并持久化到 ConfigEntry.data。
+    3. 各实体的 unique_id 全部基于 uid_switch_base 生成，防止设备短暂离线或属性变化导致 unique_id 改变，从而避免重复实体。
+    """
     from pykonkeio.manager import get_device
 
     data = hass.data[DOMAIN][entry.entry_id]
@@ -51,20 +56,31 @@ async def async_setup_entry(
         return
 
     device = get_device(host, model)
-    await device.update()
+    # 预拉取一次状态，尽量拿到 MAC
+    try:
+        await device.update()
+    except Exception:  # noqa: BLE001
+        _LOGGER.debug("Initial device update failed for switch, continue lazy load")
+
+    # 计算并持久化唯一ID基准（优先 MAC，否则回退 host）
+    uid_base = getattr(device, "mac", None) or host
+    new_data = dict(entry.data)
+    if "uid_switch_base" not in new_data:
+        new_data["uid_switch_base"] = uid_base
+        hass.config_entries.async_update_entry(entry, data=new_data, options=entry.options)
 
     entities: list[SwitchEntity] = []
 
     if hasattr(device, "socket_count"):
-        powerstrip = KonkePowerStrip(device, name)
+        powerstrip = KonkePowerStrip(device, name, new_data["uid_switch_base"])
         for i in range(device.socket_count):
             entities.append(KonkePowerStripOutlet(powerstrip, name, i))
         for i in range(getattr(device, "usb_count", 0) or 0):
             entities.append(KonkePowerStripUSB(powerstrip, name, i))
     else:
-        entities.append(KonkeOutlet(name, device, model))
+        entities.append(KonkeOutlet(name, device, new_data["uid_switch_base"], model))
         if hasattr(device, "usb_status"):
-            entities.append(KonkeUsbSwitch(name, device))
+            entities.append(KonkeUsbSwitch(name, device, new_data["uid_switch_base"]))
 
     async_add_entities(entities)
 
@@ -72,9 +88,19 @@ async def async_setup_entry(
 class KonkeOutlet(SwitchEntity):
     """Konke 单口插座。"""
 
-    def __init__(self, name: str, device: Any, model: str | None = None) -> None:
+    def __init__(self, name: str, device: Any, uid_base: str, model: str | None = None) -> None:
+        """初始化单口插座实体。
+        参数：
+        - name: 实体名称
+        - device: pykonkeio 设备实例
+        - uid_base: 唯一ID基准（优先 MAC，回退 host，已持久化）
+        - model: 设备型号标识
+        说明：
+        - 将 uid_base 固定存储，unique_id 直接使用它，确保稳定。
+        """
         self._name = name
         self._device = device
+        self._uid_base = uid_base
         self._model = model
         self._current_power_w: float | None = None
 
@@ -90,8 +116,8 @@ class KonkeOutlet(SwitchEntity):
 
     @property
     def unique_id(self) -> str:
-        """唯一 ID。"""
-        return self._device.mac
+        """唯一 ID（固定为持久化的 uid_base）。"""
+        return self._uid_base
 
     @property
     def name(self) -> str:
@@ -135,9 +161,13 @@ class KonkeOutlet(SwitchEntity):
 class KonkeUsbSwitch(SwitchEntity):
     """Konke 单口插座的 USB 口控制。"""
 
-    def __init__(self, name: str, device: Any) -> None:
+    def __init__(self, name: str, device: Any, uid_base: str) -> None:
+        """初始化 USB 控制实体。
+        - uid_base: 唯一ID基准（来自 ConfigEntry.data 的持久化值）
+        """
         self._name = name
         self._device = device
+        self._uid_base = uid_base
 
     @property
     def should_poll(self) -> bool:
@@ -149,7 +179,7 @@ class KonkeUsbSwitch(SwitchEntity):
 
     @property
     def unique_id(self) -> str:
-        return f"{self._device.mac}:usb"
+        return f"{self._uid_base}:usb"
 
     @property
     def name(self) -> str:
@@ -181,9 +211,13 @@ class KonkeUsbSwitch(SwitchEntity):
 class KonkePowerStrip:
     """Konke 多口电源排插聚合对象。"""
 
-    def __init__(self, device: Any, name: str) -> None:
+    def __init__(self, device: Any, name: str, uid_base: str) -> None:
+        """初始化聚合对象。
+        - uid_base: 唯一ID基准（来自 ConfigEntry.data 的持久化值）
+        """
         self._name = name
         self._device = device
+        self._uid_base = uid_base
         self._last_update = 0.0
 
     @property
@@ -192,7 +226,7 @@ class KonkePowerStrip:
 
     @property
     def unique_id(self) -> str:
-        return self._device.mac
+        return self._uid_base
 
     @property
     def name(self) -> str:
@@ -270,6 +304,7 @@ class KonkePowerStripOutlet(SwitchEntity):
 class KonkePowerStripUSB(SwitchEntity):
     """Konke 电源排插中的单个 USB 口。"""
 
+    # 保持实现不变，unique_id 依赖聚合对象的 uid_base，从而保持稳定
     def __init__(self, powerstrip: KonkePowerStrip, name: str, index: int) -> None:
         self._powerstrip = powerstrip
         self._name = name
