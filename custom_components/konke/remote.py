@@ -1,0 +1,224 @@
+"""Konke 遥控器平台（基于 Config Entry）
+实现要点：
+- 依据设备能力自动创建 IR/RF 两个 Remote 实体（若设备支持）
+- 兼容 Home Assistant 标准服务：remote.send_command / remote.learn_command
+- 兼容旧版命令格式 IR_1001/RF_1001，同时支持仅槽位编号 "1001"
+
+注意：
+- 标准 Remote 实体需实现 async_send_command/async_learn_command 以配合内置服务调用。
+  参考开发者文档 Remote entity 方法定义与说明。
+"""
+from __future__ import annotations
+
+import asyncio
+import logging
+from typing import Any, Iterable
+
+from homeassistant.components.remote import RemoteEntity
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.entity_platform import AddEntitiesCallback
+
+from .const import DOMAIN
+
+_LOGGER = logging.getLogger(__name__)
+
+TYPE_IR = "ir"
+TYPE_RF = "rf"
+DEFAULT_TIMEOUT = 10
+
+
+async def async_setup_entry(
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    async_add_entities: AddEntitiesCallback,
+) -> None:
+    """基于 Config Entry 加载遥控器实体。
+    实现逻辑：
+    1. 读取 host/model，并通过 pykonkeio.manager.get_device 创建设备对象。
+    2. 根据设备能力（is_support_ir / is_support_rf）分别创建 IR / RF 实体。
+    3. 实体支持标准的遥控器服务：remote.send_command / remote.learn_command。
+    """
+    from pykonkeio.manager import get_device
+
+    data = hass.data[DOMAIN][entry.entry_id]
+    host: str = data.get("host")
+    model: str = (entry.data.get("model") or "").lower()
+    name: str = entry.title or host
+
+    device = get_device(host, model)
+    # 预拉取一次状态
+    try:
+        await device.update()
+    except Exception:  # noqa: BLE001
+        _LOGGER.debug("Initial device update failed for remote, continue lazy load")
+
+    entities: list[RemoteEntity] = []
+    if getattr(device, "is_support_ir", False):
+        entities.append(KonkeRemote(device, f"{name} IR", TYPE_IR))
+    if getattr(device, "is_support_rf", False):
+        entities.append(KonkeRemote(device, f"{name} RF", TYPE_RF))
+
+    # --- 不为不支持 IR/RF 的设备创建占位实体，避免灯泡等设备出现多余遥控实体 ---
+    if not entities:
+        _LOGGER.debug("Device %s (model=%s) has no IR/RF capability, skip remote platform", host, model)
+        return
+
+    async_add_entities(entities)
+
+
+class KonkeRemote(RemoteEntity):
+    """Konke IR/RF 遥控器实体。
+
+    说明：
+    - 一个物理设备（如 K2/MiniK Pro）可能同时支持 IR 与 RF，本类用 type 区分一个实体代表何种能力。
+    - 通过实现 async_send_command/async_learn_command，配合 Home Assistant 内置服务调用。
+    """
+
+    def __init__(self, device: Any, name: str, remote_type: str) -> None:
+        """初始化实体。
+        参数：
+        - device: pykonkeio 设备实例
+        - name: 实体显示名称
+        - remote_type: "ir" 或 "rf"
+        """
+        self._name = name
+        self._device = device
+        self._type = remote_type
+        self._state = False
+
+    # -------------------- 标识与可用性 --------------------
+    @property
+    def unique_id(self) -> str:
+        """返回唯一 ID（以 MAC + 类型区分）。"""
+        mac = getattr(self._device, "mac", self._name)
+        return f"{mac}:{self._type.upper()}"
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    @property
+    def available(self) -> bool:
+        """是否可用：设备在线且支持对应类型。"""
+        if not getattr(self._device, "is_online", False):
+            return False
+        if self._type == TYPE_IR:
+            return getattr(self._device, "is_support_ir", False)
+        if self._type == TYPE_RF:
+            return getattr(self._device, "is_support_rf", False)
+        return False
+
+    @property
+    def is_on(self) -> bool:
+        """是否开启：遥控器实体以设备在线与否表示。"""
+        return getattr(self._device, "is_online", False)
+
+    # -------------------- 状态刷新 --------------------
+    async def async_update(self) -> None:
+        """主动刷新一次设备状态。"""
+        from pykonkeio.error import DeviceOffline
+
+        prev_available = self.available
+        try:
+            await self._device.update()
+        except DeviceOffline:
+            if prev_available:
+                _LOGGER.warning("Device is offline %s", self.unique_id)
+
+    # -------------------- 发送命令 --------------------
+    async def async_send_command(self, command: Iterable[str], **kwargs: Any) -> None:
+        """发送命令到设备。
+        参数：
+        - command: 命令名称列表。此集成采用“槽位编号”字符串（如 "1001"），亦兼容旧格式（如 "IR_1001"/"RF_1001"）。
+        - kwargs: 可能包含 num_repeats/delay_secs 等（由 HA 标准服务传入）。
+        实现逻辑：
+        1. 针对每个命令项解析出槽位编号（若带类型前缀且与本实体不符，将忽略并告警）。
+        2. 根据实体类型调用设备发射接口（ir_emit / rf_emit）。
+        """
+        # 兼容：若服务未传入或传入 None，按默认值处理
+        num_repeats_raw = kwargs.get("num_repeats", 1)
+        num_repeats = int(num_repeats_raw or 1)
+        delay_raw = kwargs.get("delay_secs", 0.4)
+        delay = float(delay_raw or 0.4)
+
+        for _ in range(max(1, num_repeats)):
+            for item in command:
+                parsed = self._parse_command_item(item)
+                if not parsed:
+                    _LOGGER.warning("Illegal command format: %s", item)
+                    continue
+                ctype, slot = parsed
+                if ctype and ctype != self._type:
+                    _LOGGER.warning("Command type mismatch for %s: %s", self.entity_id, item)
+                    continue
+                await self._emit(slot)
+                await asyncio.sleep(delay)
+
+    # -------------------- 学习命令 --------------------
+    async def async_learn_command(self, **kwargs: Any) -> None:
+        """进入学习模式学习命令。
+        参数（与内置服务 remote.learn_command 对齐）：
+        - command: 期望学习的命令名称列表。此集成约定填写“槽位编号”的字符串（如 "1001"）。
+        - command_type: 可选，若提供且与实体类型不符则直接报错；通常无需提供，由选择实体决定类型。
+        - timeout: 可选，学习超时时间秒，默认 10。
+        实现逻辑：
+        1. 解析 command 列表为槽位整数；
+        2. 依次调用设备学习接口（ir_learn / rf_learn）。
+        """
+        commands: Iterable[str] | None = kwargs.get("command")
+        command_type: str | None = kwargs.get("command_type")
+        timeout_raw = kwargs.get("timeout", DEFAULT_TIMEOUT)
+        timeout: int = int(timeout_raw or DEFAULT_TIMEOUT)
+
+        if command_type and command_type.lower() != self._type:
+            raise ValueError(f"command_type {command_type} mismatched with entity type {self._type}")
+
+        if not commands:
+            _LOGGER.warning("No command given for learn_command")
+            return
+
+        for item in commands:
+            parsed = self._parse_command_item(item)
+            # 学习时允许仅槽位编号（无前缀），若有前缀必须匹配
+            if not parsed:
+                _LOGGER.warning("Illegal command for learning: %s", item)
+                continue
+            ctype, slot = parsed
+            if ctype and ctype != self._type:
+                _LOGGER.warning("Command type mismatch for learning: %s", item)
+                continue
+            ok = await self._learn(slot, timeout)
+            if not ok:
+                _LOGGER.warning("Learn command failed on slot %s", slot)
+
+    # -------------------- 工具方法 --------------------
+    def _parse_command_item(self, item: str) -> tuple[str | None, int] | None:
+        """解析命令项，返回 (ctype, slot)。
+        支持格式：
+        - "1001" -> (None, 1001)
+        - "IR_1001" / "RF_1001"（大小写不敏感）-> ("ir"/"rf", 1001)
+        """
+        try:
+            if "_" in item:
+                ctype, slot = item.split("_", 1)
+                return ctype.lower(), int(slot)
+            return None, int(item)
+        except Exception:  # noqa: BLE001
+            return None
+
+    async def _emit(self, slot: int) -> bool:
+        """根据实体类型发射一次命令。"""
+        if self._type == TYPE_IR:
+            return await self._device.ir_emit(slot)
+        if self._type == TYPE_RF:
+            return await self._device.rf_emit(slot)
+        return False
+
+    async def _learn(self, slot: int, timeout: int) -> bool:
+        """根据实体类型学习一次命令。"""
+        if self._type == TYPE_IR:
+            return await self._device.ir_learn(slot, timeout=timeout)
+        if self._type == TYPE_RF:
+            return await self._device.rf_learn(slot, timeout=timeout)
+        return False

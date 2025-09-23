@@ -1,0 +1,305 @@
+"""Konke 插座/电源排插平台（基于 Config Entry）
+实现要点：
+- 兼容老版本的单口插座 / 多口电源排插 / USB 口控制与功率读取
+- 通过 pykonkeio.manager.get_device 获取设备实例
+- 保留主动轮询（should_poll=True），与老版本行为一致
+"""
+from __future__ import annotations
+
+import logging
+import time
+from typing import Any
+
+from homeassistant.components.switch import SwitchEntity
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.core import HomeAssistant
+from homeassistant.helpers.entity_platform import AddEntitiesCallback
+
+from .const import DOMAIN
+
+_LOGGER = logging.getLogger(__name__)
+
+# 型号集合（与老版本保持一致，小写）
+MODEL_K1 = ["smart plugin", "k1"]
+MODEL_K2 = ["k2", "k2 pro"]
+MODEL_MINIK = ["minik", "minik pro"]
+MODEL_MUL = ["mul"]
+MODEL_MICMUL = ["micmul"]
+
+MODEL_SWITCH = MODEL_K1 + MODEL_K2 + MODEL_MINIK
+MODEL_POWER_STRIP = MODEL_MUL + MODEL_MICMUL
+
+UPDATE_DEBONCE = 0.3
+
+
+async def async_setup_entry(
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    async_add_entities: AddEntitiesCallback,
+) -> None:
+    """基于 Config Entry 加载开关实体。"""
+    from pykonkeio.manager import get_device
+
+    data = hass.data[DOMAIN][entry.entry_id]
+    host: str = data.get("host")
+    model: str = (entry.data.get("model") or "").lower()
+    name: str = entry.title or host
+
+    # --- 仅在开关/排插型号时加载本平台，避免灯泡等型号创建开关实体 ---
+    if model not in (MODEL_SWITCH + MODEL_POWER_STRIP):
+        _LOGGER.debug("Skip switch platform for model=%s host=%s", model, host)
+        return
+
+    device = get_device(host, model)
+    await device.update()
+
+    entities: list[SwitchEntity] = []
+
+    if hasattr(device, "socket_count"):
+        powerstrip = KonkePowerStrip(device, name)
+        for i in range(device.socket_count):
+            entities.append(KonkePowerStripOutlet(powerstrip, name, i))
+        for i in range(getattr(device, "usb_count", 0) or 0):
+            entities.append(KonkePowerStripUSB(powerstrip, name, i))
+    else:
+        entities.append(KonkeOutlet(name, device, model))
+        if hasattr(device, "usb_status"):
+            entities.append(KonkeUsbSwitch(name, device))
+
+    async_add_entities(entities)
+
+
+class KonkeOutlet(SwitchEntity):
+    """Konke 单口插座。"""
+
+    def __init__(self, name: str, device: Any, model: str | None = None) -> None:
+        self._name = name
+        self._device = device
+        self._model = model
+        self._current_power_w: float | None = None
+
+    @property
+    def should_poll(self) -> bool:
+        """启用轮询。"""
+        return True
+
+    @property
+    def available(self) -> bool:
+        """是否可用。"""
+        return self._device.is_online
+
+    @property
+    def unique_id(self) -> str:
+        """唯一 ID。"""
+        return self._device.mac
+
+    @property
+    def name(self) -> str:
+        """名称。"""
+        return self._name
+
+    @property
+    def is_on(self) -> bool:
+        """是否开启。"""
+        return self._device.status == "open"
+
+    @property
+    def current_power_w(self) -> float | None:
+        """当前功率（W）。"""
+        return self._current_power_w
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        """打开插座。"""
+        await self._device.turn_on()
+        _LOGGER.debug("Turn on outlet %s", self.unique_id)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        """关闭插座。"""
+        await self._device.turn_off()
+        _LOGGER.debug("Turn off outlet %s", self.unique_id)
+
+    async def async_update(self) -> None:
+        """同步插座状态。"""
+        from pykonkeio.error import DeviceOffline
+
+        prev_available = self.available
+        try:
+            await self._device.update(type="relay")
+            if self._model and self._model in MODEL_K2:
+                self._current_power_w = await self._device.get_power()
+        except DeviceOffline:
+            if prev_available:
+                _LOGGER.warning("Device is offline %s", self.entity_id)
+
+
+class KonkeUsbSwitch(SwitchEntity):
+    """Konke 单口插座的 USB 口控制。"""
+
+    def __init__(self, name: str, device: Any) -> None:
+        self._name = name
+        self._device = device
+
+    @property
+    def should_poll(self) -> bool:
+        return True
+
+    @property
+    def available(self) -> bool:
+        return self._device.is_online
+
+    @property
+    def unique_id(self) -> str:
+        return f"{self._device.mac}:usb"
+
+    @property
+    def name(self) -> str:
+        return f"{self._name}_usb"
+
+    @property
+    def is_on(self) -> bool:
+        return self._device.usb_status == "open"
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self._device.turn_on_usb()
+        _LOGGER.debug("Turn on usb %s", self.unique_id)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self._device.turn_off_usb()
+        _LOGGER.debug("Turn off usb %s", self.unique_id)
+
+    async def async_update(self) -> None:
+        from pykonkeio.error import DeviceOffline
+
+        prev_available = self.available
+        try:
+            await self._device.update(type="usb")
+        except DeviceOffline:
+            if prev_available:
+                _LOGGER.warning("Device is offline %s", self.entity_id)
+
+
+class KonkePowerStrip:
+    """Konke 多口电源排插聚合对象。"""
+
+    def __init__(self, device: Any, name: str) -> None:
+        self._name = name
+        self._device = device
+        self._last_update = 0.0
+
+    @property
+    def available(self) -> bool:
+        return self._device.is_online
+
+    @property
+    def unique_id(self) -> str:
+        return self._device.mac
+
+    @property
+    def name(self) -> str:
+        return self._name
+
+    def get_status(self, index: int) -> bool:
+        return self._device.status[index] == "open"
+
+    def get_usb_status(self, index: int) -> bool:
+        return self._device.usb_status[index] == "open"
+
+    async def async_turn_on(self, index: int) -> None:
+        await self._device.turn_on(index)
+
+    async def async_turn_off(self, index: int) -> None:
+        await self._device.turn_off(index)
+
+    async def async_turn_on_usb(self, index: int) -> None:
+        await self._device.turn_on_usb(index)
+
+    async def async_turn_off_usb(self, index: int) -> None:
+        await self._device.turn_off_usb(index)
+
+    async def async_update(self) -> None:
+        from pykonkeio.error import DeviceOffline
+
+        prev_available = self.available
+        if time.time() - self._last_update >= UPDATE_DEBONCE:
+            self._last_update = time.time()
+            try:
+                await self._device.update()
+            except DeviceOffline:
+                if prev_available:
+                    _LOGGER.warning("Device is offline %s", self.unique_id)
+
+
+class KonkePowerStripOutlet(SwitchEntity):
+    """Konke 电源排插中的单个插口。"""
+
+    def __init__(self, powerstrip: KonkePowerStrip, name: str, index: int) -> None:
+        self._powerstrip = powerstrip
+        self._name = name
+        self._index = index
+
+    @property
+    def should_poll(self) -> bool:
+        return True
+
+    @property
+    def available(self) -> bool:
+        return self._powerstrip.available
+
+    @property
+    def unique_id(self) -> str:
+        return f"{self._powerstrip.unique_id}:{self._index + 1}"
+
+    @property
+    def name(self) -> str:
+        return f"{self._name}_{self._index + 1}"
+
+    @property
+    def is_on(self) -> bool:
+        return self._powerstrip.get_status(self._index)
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self._powerstrip.async_turn_on(self._index)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self._powerstrip.async_turn_off(self._index)
+
+    async def async_update(self) -> None:
+        await self._powerstrip.async_update()
+
+
+class KonkePowerStripUSB(SwitchEntity):
+    """Konke 电源排插中的单个 USB 口。"""
+
+    def __init__(self, powerstrip: KonkePowerStrip, name: str, index: int) -> None:
+        self._powerstrip = powerstrip
+        self._name = name
+        self._index = index
+
+    @property
+    def should_poll(self) -> bool:
+        return True
+
+    @property
+    def available(self) -> bool:
+        return self._powerstrip.available
+
+    @property
+    def unique_id(self) -> str:
+        return f"{self._powerstrip.unique_id}:usb_{self._index + 1}"
+
+    @property
+    def name(self) -> str:
+        return f"{self._name}_usb{self._index + 1}"
+
+    @property
+    def is_on(self) -> bool:
+        return self._powerstrip.get_usb_status(self._index)
+
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        await self._powerstrip.async_turn_on_usb(self._index)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        await self._powerstrip.async_turn_off_usb(self._index)
+
+    async def async_update(self) -> None:
+        await self._powerstrip.async_update()

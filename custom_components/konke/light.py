@@ -1,0 +1,285 @@
+"""Konke 灯光平台（基于 Config Entry）
+实现要点：
+- 从 Config Entry 中读取 host / model
+- 使用 pykonkeio 创建设备对象
+- 提供开关、亮度、色温、颜色等能力（视具体型号支持）
+
+说明：
+- Windows11 上编写，最终运行环境为 Linux（Ubuntu/Debian），不涉及平台相关路径操作。
+- 新版 Home Assistant 建议使用 LightEntity 与 ColorMode 表达能力。
+"""
+from __future__ import annotations
+
+import logging
+from typing import Any, Iterable
+
+from homeassistant.components.light import (
+    ATTR_BRIGHTNESS,
+    ATTR_COLOR_TEMP,
+    ATTR_HS_COLOR,
+    ColorMode,
+    LightEntity,
+)
+from homeassistant.core import HomeAssistant
+from homeassistant.config_entries import ConfigEntry
+from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.helpers.entity import DeviceInfo
+
+from .const import DOMAIN
+
+_LOGGER = logging.getLogger(__name__)
+
+# 统一的型号常量（保持与老版本一致，小写）
+MODEL_KLIGHT = "klight"
+MODEL_KBULB = "kbulb"
+MODEL_K2_LIGHT = "k2_light"
+
+# KBulb 色温范围（开尔文）
+KBLUB_MIN_KELVIN = 2700
+KBLUB_MAX_KELVIN = 6493
+
+
+async def async_setup_entry(
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    async_add_entities: AddEntitiesCallback,
+) -> None:
+    """基于 Config Entry 加载灯光实体。
+    实现逻辑：
+    1. 读取用户在 Config Flow 中保存的 host / model。
+    2. 基于不同型号构建设备对象（通过 pykonkeio）。
+    3. 创建并添加对应的实体。
+    """
+    data = hass.data[DOMAIN][entry.entry_id]
+    host: str = data.get("host")
+    model: str = (entry.data.get("model") or "").lower()
+    name: str = entry.title or host
+
+    # --- 仅在灯光型号时加载本平台，避免非灯光型号误创建实体 ---
+    if model not in (MODEL_KLIGHT, MODEL_KBULB, MODEL_K2_LIGHT):
+        _LOGGER.debug("Skip light platform for model=%s host=%s", model, host)
+        return
+
+    # 创建设备对象（依据型号）
+    device = None
+    if model == MODEL_KLIGHT:
+        from pykonkeio.device import KLight
+
+        device = KLight(host)
+    elif model == MODEL_KBULB:
+        from pykonkeio.device import KBulb
+
+        device = KBulb(host)
+    else:
+        from pykonkeio.device import K2
+
+        device = K2(host)
+
+    # 预拉取一次状态，尽量拿到 MAC 以生成稳定的 unique_id
+    try:
+        await device.update()
+    except Exception:  # noqa: BLE001
+        _LOGGER.debug("Initial device update failed for light, continue lazy load")
+
+    # 计算并固定唯一ID：优先 MAC；若无则回退到 host。
+    mac = getattr(device, "mac", None)
+    if model == MODEL_K2_LIGHT and mac:
+        uid = f"{mac}:light"
+    elif mac:
+        uid = mac
+    else:
+        uid = f"{host}:light"
+
+    entity = KonkeLight(device, name, model, uid)
+    async_add_entities([entity])
+    _LOGGER.debug("Init %s %s %s", model, host, entity.unique_id)
+
+
+class KonkeLight(LightEntity):
+    """Konke 灯光实体。
+
+    说明：
+    - 支持能力根据型号不同而异：
+      - kbulb：亮度 + 色温
+      - klight：亮度 + 颜色（HS）
+      - k2_light：仅开关
+    - 设备状态获取与控制通过 pykonkeio 提供的设备对象完成。
+    """
+
+    def __init__(self, device: Any, name: str, model: str, uid: str) -> None:
+        """初始化实体。
+        参数：
+        - device: pykonkeio 创建设备实例
+        - name: 实体显示名称
+        - model: 设备型号（小写）
+        - uid: 预先计算好的稳定唯一ID
+        实现：
+        - 将唯一ID固定到 _uid，避免后续因设备属性刷新导致唯一ID变化。
+        """
+        self._device = device
+        self._name = name
+        self._model = model
+        self._uid = uid
+
+    @property
+    def device_info(self) -> DeviceInfo:
+        """提供设备信息，便于设备聚合到同一“设备”页面。
+        - identifiers：使用 DOMAIN + MAC（若无 MAC 则使用 uid）
+        - manufacturer / model：用于设备展示
+        """
+        identifier = getattr(self._device, "mac", None) or self._uid
+        return DeviceInfo(
+            identifiers={(DOMAIN, identifier)},
+            manufacturer="Konke",
+            name=self._name,
+            model=self._model,
+        )
+
+    @property
+    def available(self) -> bool:
+        """实体是否可用。
+        逻辑：直接返回底层设备在线状态。
+        """
+        return self._device.is_online
+
+    @property
+    def unique_id(self) -> str:
+        """返回实体唯一 ID（固定值）。"""
+        return self._uid
+
+    @property
+    def name(self) -> str:
+        """实体名称。"""
+        return self._name
+
+    @property
+    def is_on(self) -> bool:
+        """灯是否开启。"""
+        if self._model == MODEL_K2_LIGHT:
+            return self._device.light_status == "open"
+        return self._device.status == "open"
+
+    # ==================== 颜色模式与能力声明（新版接口） ====================
+    @property
+    def supported_color_modes(self) -> set[ColorMode] | None:
+        """声明支持的颜色模式集合。"""
+        if self._model == MODEL_KBULB:
+            return {ColorMode.BRIGHTNESS, ColorMode.COLOR_TEMP}
+        if self._model == MODEL_KLIGHT:
+            return {ColorMode.BRIGHTNESS, ColorMode.HS}
+        if self._model == MODEL_K2_LIGHT:
+            return {ColorMode.ONOFF}
+        return {ColorMode.ONOFF}
+
+    @property
+    def color_mode(self) -> ColorMode | None:
+        """当前颜色模式（用于前端展示）。
+        简化处理：根据型号返回主模式。
+        """
+        if self._model == MODEL_KBULB:
+            return ColorMode.COLOR_TEMP
+        if self._model == MODEL_KLIGHT:
+            return ColorMode.HS
+        if self._model == MODEL_K2_LIGHT:
+            return ColorMode.ONOFF
+        return ColorMode.ONOFF
+
+    # ==================== 状态属性（亮度/色温/颜色） ====================
+    @property
+    def brightness(self) -> int | None:
+        """亮度，0-255。"""
+        if self._model in (MODEL_KBULB, MODEL_KLIGHT):
+            return int(self._device.brightness / 100 * 255)
+        return None
+
+    @property
+    def hs_color(self) -> tuple[float, float] | None:
+        """HS 颜色值。"""
+        if self._model == MODEL_KLIGHT:
+            from homeassistant.util.color import color_RGB_to_hs as RGB_to_hs
+
+            return RGB_to_hs(*self._device.color)
+        return None
+
+    @property
+    def color_temp_kelvin(self) -> int | None:
+        """当前色温（开尔文）。"""
+        if self._model == MODEL_KBULB:
+            return int(self._device.ct)
+        return None
+
+    @property
+    def min_color_temp_kelvin(self) -> int | None:
+        """最小支持色温（开尔文）。"""
+        if self._model == MODEL_KBULB:
+            return KBLUB_MIN_KELVIN
+        return None
+
+    @property
+    def max_color_temp_kelvin(self) -> int | None:
+        """最大支持色温（开尔文）。"""
+        if self._model == MODEL_KBULB:
+            return KBLUB_MAX_KELVIN
+        return None
+
+    # ==================== 控制动作 ====================
+    async def async_turn_on(self, **kwargs: Any) -> None:
+        """打开灯并按需设置亮度/色温/颜色。
+        实现逻辑：
+        1. 如当前为关闭则先发送开灯指令（不同型号方法不同）。
+        2. 根据参数设置亮度、色温或颜色。
+        """
+        _LOGGER.debug("Turn on light %s %s", getattr(self._device, "ip", ""), kwargs)
+        if not self.is_on:
+            if self._model == MODEL_K2_LIGHT:
+                await self._device.turn_on_light()
+            else:
+                await self._device.turn_on()
+
+        if ATTR_BRIGHTNESS in kwargs and self._model in (MODEL_KBULB, MODEL_KLIGHT):
+            target = int(round(kwargs[ATTR_BRIGHTNESS] * 100 / 255))
+            if int(self._device.brightness) != target:
+                await self._device.set_brightness(target)
+
+        if ATTR_COLOR_TEMP in kwargs and self._model == MODEL_KBULB:
+            from homeassistant.util.color import color_temperature_mired_to_kelvin as mired_to_kelvin
+
+            kelvin = int(mired_to_kelvin(kwargs[ATTR_COLOR_TEMP]))
+            if int(self._device.ct) != kelvin:
+                await self._device.set_ct(kelvin)
+
+        if ATTR_HS_COLOR in kwargs and self._model == MODEL_KLIGHT:
+            from homeassistant.util.color import color_hs_to_RGB as hs_to_RGB
+
+            hs_color = kwargs[ATTR_HS_COLOR]
+            rgb_color = hs_to_RGB(*hs_color)
+            if tuple(self._device.color) != tuple(rgb_color):
+                await self._device.set_color(*rgb_color)
+
+    async def async_turn_off(self, **kwargs: Any) -> None:
+        """关闭灯。"""
+        if self._model == MODEL_K2_LIGHT:
+            await self._device.turn_off_light()
+        else:
+            await self._device.turn_off()
+        _LOGGER.debug("Turn off light %s", getattr(self._device, "ip", ""))
+
+    async def async_update(self) -> None:
+        """主动拉取一次设备状态。
+        说明：
+        - 直接调用设备 update 接口，保持与老版本一致的行为。
+        - 若后续改用 DataUpdateCoordinator，可删除 should_poll 并继承 CoordinatorEntity。
+        """
+        from pykonkeio.error import DeviceOffline
+
+        prev_available = self.available
+        try:
+            await self._device.update(type="light")
+        except DeviceOffline:
+            if prev_available:
+                _LOGGER.warning("Device is offline %s", self.entity_id)
+
+    @property
+    def should_poll(self) -> bool:
+        """启用轮询更新。"""
+        return True
