@@ -14,7 +14,7 @@ from typing import Any, Iterable
 
 from homeassistant.components.light import (
     ATTR_BRIGHTNESS,
-    ATTR_COLOR_TEMP,
+    ATTR_COLOR_TEMP_KELVIN,
     ATTR_HS_COLOR,
     ColorMode,
     LightEntity,
@@ -176,9 +176,11 @@ class KonkeLight(LightEntity):
     def supported_color_modes(self) -> set[ColorMode] | None:
         """声明支持的颜色模式集合。"""
         if self._model == MODEL_KBULB:
-            return {ColorMode.BRIGHTNESS, ColorMode.COLOR_TEMP}
+            # 色温模式隐含亮度能力，无需同时声明 BRIGHTNESS
+            return {ColorMode.COLOR_TEMP}
         if self._model == MODEL_KLIGHT:
-            return {ColorMode.BRIGHTNESS, ColorMode.HS}
+            # HS 模式隐含亮度能力，无需同时声明 BRIGHTNESS
+            return {ColorMode.HS}
         if self._model == MODEL_K2_LIGHT:
             return {ColorMode.ONOFF}
         return {ColorMode.ONOFF}
@@ -253,10 +255,16 @@ class KonkeLight(LightEntity):
             if int(self._device.brightness) != target:
                 await self._device.set_brightness(target)
 
-        if ATTR_COLOR_TEMP in kwargs and self._model == MODEL_KBULB:
+        # 优先使用新属性：开尔文值
+        if ATTR_COLOR_TEMP_KELVIN in kwargs and self._model == MODEL_KBULB:
+            kelvin = int(kwargs[ATTR_COLOR_TEMP_KELVIN])
+            if int(self._device.ct) != kelvin:
+                await self._device.set_ct(kelvin)
+        # 兼容旧属性：mired 值（无需导入废弃常量，直接按键名判断）
+        elif "color_temp" in kwargs and self._model == MODEL_KBULB:
             from homeassistant.util.color import color_temperature_mired_to_kelvin as mired_to_kelvin
 
-            kelvin = int(mired_to_kelvin(kwargs[ATTR_COLOR_TEMP]))
+            kelvin = int(mired_to_kelvin(kwargs["color_temp"]))
             if int(self._device.ct) != kelvin:
                 await self._device.set_ct(kelvin)
 
