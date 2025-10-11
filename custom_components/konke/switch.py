@@ -14,6 +14,7 @@ from homeassistant.components.switch import SwitchEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.exceptions import ConfigEntryNotReady
 
 from .const import DOMAIN
 
@@ -40,7 +41,7 @@ async def async_setup_entry(
     """基于 Config Entry 加载开关实体。
     实现逻辑（加固 unique_id 稳定性）：
     1. 仅在 K1/K2/MiniK 与电源排插型号上加载本平台。
-    2. 首次加载时尝试更新设备以获取 MAC；计算“唯一ID基准”uid_switch_base（优先 MAC，回退 host），并持久化到 ConfigEntry.data。
+    2. 首次加载时尝试更新设备以获取 MAC；计算“唯一ID基准”uid_switch_base（优先 MAC，回退入口标题/host），并持久化到 ConfigEntry.data。
     3. 各实体的 unique_id 全部基于 uid_switch_base 生成，防止设备短暂离线或属性变化导致 unique_id 改变，从而避免重复实体。
     """
     from pykonkeio.manager import get_device
@@ -56,14 +57,14 @@ async def async_setup_entry(
         return
 
     device = get_device(host, model)
-    # 预拉取一次状态，尽量拿到 MAC
+    # 预拉取一次状态，尽量拿到 MAC；不可达则延迟加载由 HA 重试
     try:
         await device.update()
-    except Exception:  # noqa: BLE001
-        _LOGGER.debug("Initial device update failed for switch, continue lazy load")
+    except Exception as err:  # noqa: BLE001
+        raise ConfigEntryNotReady(f"Konke switch device not reachable: {host}") from err
 
-    # 计算并持久化唯一ID基准（优先 MAC，否则回退 host）
-    uid_base = getattr(device, "mac", None) or host
+    # 计算并持久化唯一ID基准（优先 MAC，否则回退入口标题/host）
+    uid_base = getattr(device, "mac", None) or name
     new_data = dict(entry.data)
     if "uid_switch_base" not in new_data:
         new_data["uid_switch_base"] = uid_base
@@ -93,7 +94,7 @@ class KonkeOutlet(SwitchEntity):
         参数：
         - name: 实体名称
         - device: pykonkeio 设备实例
-        - uid_base: 唯一ID基准（优先 MAC，回退 host，已持久化）
+        - uid_base: 唯一ID基准（优先 MAC，回退入口标题/host，已持久化）
         - model: 设备型号标识
         说明：
         - 将 uid_base 固定存储，unique_id 直接使用它，确保稳定。
@@ -118,6 +119,21 @@ class KonkeOutlet(SwitchEntity):
     def unique_id(self) -> str:
         """唯一 ID（固定为持久化的 uid_base）。"""
         return self._uid_base
+
+    @property
+    def device_info(self) -> dict[str, Any]:
+        """设备信息：用于设备注册表归属与展示。
+        标准字段：identifiers/ manufacturer/ model/ name。
+        - identifiers 采用 (DOMAIN, uid_base) 以保证跨重载稳定并可聚合实体。
+        - name 使用入口标题（实体名称基），避免带有 _usb/_1 后缀影响设备展示名。
+        """
+        return {
+            "identifiers": {(DOMAIN, self._uid_base)},
+            "manufacturer": "Konke",
+            "model": self._model or getattr(self._device, "model", None),
+            "name": self._name,
+            **({"connections": {("mac", getattr(self._device, "mac", None))}} if getattr(self._device, "mac", None) else {}),
+        }
 
     @property
     def name(self) -> str:
@@ -180,6 +196,17 @@ class KonkeUsbSwitch(SwitchEntity):
     @property
     def unique_id(self) -> str:
         return f"{self._uid_base}:usb"
+
+    @property
+    def device_info(self) -> dict[str, Any]:
+        """设备信息：USB 口归属同一物理设备。"""
+        return {
+            "identifiers": {(DOMAIN, self._uid_base)},
+            "manufacturer": "Konke",
+            "model": getattr(self._device, "model", None),
+            "name": self._name,
+            **({"connections": {("mac", getattr(self._device, "mac", None))}} if getattr(self._device, "mac", None) else {}),
+        }
 
     @property
     def name(self) -> str:
@@ -284,6 +311,17 @@ class KonkePowerStripOutlet(SwitchEntity):
         return f"{self._powerstrip.unique_id}:{self._index + 1}"
 
     @property
+    def device_info(self) -> dict[str, Any]:
+        """设备信息：插口归属同一物理排插设备。"""
+        return {
+            "identifiers": {(DOMAIN, self._powerstrip.unique_id)},
+            "manufacturer": "Konke",
+            "model": getattr(self._powerstrip._device, "model", None),
+            "name": self._name,
+            **({"connections": {("mac", getattr(self._powerstrip._device, "mac", None))}} if getattr(self._powerstrip._device, "mac", None) else {}),
+        }
+
+    @property
     def name(self) -> str:
         return f"{self._name}_{self._index + 1}"
 
@@ -321,6 +359,17 @@ class KonkePowerStripUSB(SwitchEntity):
     @property
     def unique_id(self) -> str:
         return f"{self._powerstrip.unique_id}:usb_{self._index + 1}"
+
+    @property
+    def device_info(self) -> dict[str, Any]:
+        """设备信息：排插 USB 口归属同一物理设备。"""
+        return {
+            "identifiers": {(DOMAIN, self._powerstrip.unique_id)},
+            "manufacturer": "Konke",
+            "model": getattr(self._powerstrip._device, "model", None),
+            "name": self._name,
+            **({"connections": {("mac", getattr(self._powerstrip._device, "mac", None))}} if getattr(self._powerstrip._device, "mac", None) else {}),
+        }
 
     @property
     def name(self) -> str:
