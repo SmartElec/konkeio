@@ -5,10 +5,12 @@
 
 说明：
 - model 字段用于确定底层设备类型，便于各平台（light/switch/remote）创建合适的实体与控制逻辑。
+- 在表单阶段进行 IP 格式与设备连通性校验，不可达则阻止提交并提示错误。
 """
 from __future__ import annotations
 
 from typing import Any
+import ipaddress
 
 import voluptuous as vol
 
@@ -17,6 +19,8 @@ from homeassistant.core import callback
 from homeassistant.data_entry_flow import FlowResult
 
 from .const import DOMAIN, CONF_HOST, CONF_TOKEN
+from pykonkeio.manager import get_device
+from pykonkeio.error import DeviceOffline
 
 # 统一支持的设备型号（根据老版本平台汇总，全部小写）
 SUPPORTED_MODELS: list[str] = [
@@ -57,15 +61,44 @@ class KonkeConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
     async def async_step_user(self, user_input: dict[str, Any] | None = None) -> FlowResult:
         """用户触发的首次配置步骤。
         实现逻辑：
-        1. 若用户提交了数据，则创建 config entry（保存到 entry.data）。
-        2. 若尚未提交，则展示表单。
-        3. 使用 host 作为唯一 ID，避免重复添加。
+        1. 若用户提交了数据，先进行 IP 格式校验与设备连通性验证；不可达则阻止提交并在表单提示错误。
+        2. 校验通过后创建 config entry（保存到 entry.data）。
+        3. 若尚未提交，则展示表单。
+        4. 使用 host 作为唯一 ID，避免重复添加。
         """
         errors: dict[str, str] = {}
 
         if user_input is not None:
             host = user_input[CONF_HOST]
+            model = user_input["model"].lower()
             name = user_input.get("name") or host
+
+            # 1) 基本 IP 格式校验（阻止明显错误的主机地址）
+            try:
+                ipaddress.ip_address(host)
+            except ValueError:
+                errors["host"] = "invalid_host"
+
+            # 2) 连通性校验：尝试创建设备并主动更新一次
+            if not errors:
+                try:
+                    device = get_device(host, model)
+                    # 尝试与设备通信；若不可达或拒绝，抛出异常并阻止提交
+                    await device.update()
+                except DeviceOffline:
+                    errors["base"] = "cannot_connect"
+                except Exception:  # noqa: BLE001
+                    errors["base"] = "cannot_connect"
+
+            if errors:
+                # 带建议值重新展示表单，阻止创建条目
+                return self.async_show_form(
+                    step_id="user",
+                    data_schema=self.add_suggested_values_to_schema(USER_SCHEMA, user_input),
+                    errors=errors,
+                )
+
+            # 3) 校验通过：创建配置条目
             # 唯一 ID 使用 host（如设备唯一性不够，后续可扩展为 MAC）
             await self.async_set_unique_id(host)
             self._abort_if_unique_id_configured()
@@ -73,13 +106,13 @@ class KonkeConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             data = {
                 CONF_HOST: host,
                 CONF_TOKEN: user_input.get(CONF_TOKEN, ""),
-                "model": user_input["model"],
+                "model": model,
                 # 默认的 options 可在 Options Flow 中覆盖
                 "scan_interval": 30,
             }
             return self.async_create_entry(title=name, data=data)
 
-        return self.async_show_form(step_id="user", data_schema=USER_SCHEMA, errors=errors)
+        return self.async_show_form(step_id="user", data_schema=USER_SCHEMA, errors={})
 
     @staticmethod
     @callback
