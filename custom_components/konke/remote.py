@@ -18,6 +18,7 @@ from homeassistant.components.remote import RemoteEntity
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
+from homeassistant.exceptions import ConfigEntryNotReady
 
 from .const import DOMAIN
 
@@ -36,7 +37,7 @@ async def async_setup_entry(
     """基于 Config Entry 加载遥控器实体。
     实现逻辑：
     1. 读取 host/model，并通过 pykonkeio.manager.get_device 创建设备对象；初次尝试 update 以尽量拿到 MAC。
-    2. 为 IR/RF 分别计算并“持久化一次”的唯一ID（优先使用 MAC；若无则回退 host），写入 ConfigEntry.data。
+    2. 为 IR/RF 分别计算并“持久化一次”的唯一ID（优先使用 MAC；若无则回退入口标题/host），写入 ConfigEntry.data。
     3. 创建实体时使用持久化的唯一ID，确保在设备离线/恢复、集成重载后 unique_id 不变，从根源杜绝重复实体。
     """
     from pykonkeio.manager import get_device
@@ -47,13 +48,13 @@ async def async_setup_entry(
     name: str = entry.title or host
 
     device = get_device(host, model)
-    # 预拉取一次状态，尽量拿到 MAC
+    # 预拉取一次状态，尽量拿到 MAC；不可达则延迟加载由 HA 重试
     try:
         await device.update()
-    except Exception:  # noqa: BLE001
-        _LOGGER.debug("Initial device update failed for remote, continue lazy load")
+    except Exception as err:  # noqa: BLE001
+        raise ConfigEntryNotReady(f"Konke remote device not reachable: {host}") from err
 
-    # 计算并持久化 IR/RF 的唯一ID（优先 MAC，否则回退 name 以兼容旧版）
+    # 计算并持久化 IR/RF 的唯一ID（优先 MAC，否则回退入口标题/host 以兼容旧版）
     base_id = getattr(device, "mac", None) or name
     new_data = dict(entry.data)
     changed = False
@@ -115,6 +116,28 @@ class KonkeRemote(RemoteEntity):
     def unique_id(self) -> str:
         """返回唯一 ID（固定为持久化 uid）。"""
         return self._uid
+
+    @property
+    def device_info(self) -> dict[str, Any]:
+        """设备信息：将 IR/RF 实体归属同一物理设备并展示信息。
+        - identifiers 采用 (DOMAIN, uid_base)，其中 uid_base 为去掉末尾 ":IR"/":RF" 的基准。
+        - name 采用不带 IR/RF 后缀的设备名，避免设备页显示重复后缀。
+        """
+        uid_base = self._uid.rsplit(":", 1)[0]
+        mac = getattr(self._device, "mac", None)
+        id_base = mac or uid_base
+        name_base = (
+            self._name.rsplit(" ", 1)[0]
+            if self._name.endswith((" IR", " RF"))
+            else self._name
+        )
+        return {
+            "identifiers": {(DOMAIN, id_base)},
+            "manufacturer": "Konke",
+            "model": getattr(self._device, "model", None),
+            "name": name_base,
+            **({"connections": {("mac", mac)}} if mac else {}),
+        }
 
     @property
     def name(self) -> str:
