@@ -23,6 +23,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.entity import DeviceInfo
+from homeassistant.exceptions import ConfigEntryNotReady
 
 from .const import DOMAIN
 
@@ -74,11 +75,11 @@ async def async_setup_entry(
 
         device = K2(host)
 
-    # 预拉取一次状态，尽量拿到 MAC 以生成稳定的 unique_id
+    # 预拉取一次状态，尽量拿到 MAC；不可达则延迟加载由 HA 重试
     try:
         await device.update()
-    except Exception:  # noqa: BLE001
-        _LOGGER.debug("Initial device update failed for light, continue lazy load")
+    except Exception as err:  # noqa: BLE001
+        raise ConfigEntryNotReady(f"Konke light device not reachable: {host}") from err
 
     # 计算唯一ID（优先 MAC；K2_Light 追加 :light；若无则回退 host:light），并将其持久化到 ConfigEntry
     # 目的：
@@ -140,11 +141,13 @@ class KonkeLight(LightEntity):
         - manufacturer / model：用于设备展示
         """
         identifier = getattr(self._device, "mac", None) or self._uid
+        mac = getattr(self._device, "mac", None)
         return DeviceInfo(
             identifiers={(DOMAIN, identifier)},
             manufacturer="Konke",
             name=self._name,
             model=self._model,
+            connections={("mac", mac)} if mac else None,
         )
 
     @property
