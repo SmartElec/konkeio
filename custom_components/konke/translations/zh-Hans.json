@@ -1,0 +1,55 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Konke 设置",
+        "description": "请选择设置方式。",
+        "menu_options": {
+          "manual": "手动添加",
+          "discover": "自动发现"
+        }
+      },
+      "manual": {
+        "title": "手动添加设备",
+        "data": {
+          "host": "主机地址",
+          "model": "设备型号",
+          "name": "名称"
+        }
+      },
+      "discover_pick": {
+        "title": "选择已发现的设备",
+        "data": {
+          "pick": "设备"
+        }
+      }
+      ,
+      "discover_confirm": {
+        "title": "确认并编辑已发现设备",
+        "description": "在添加前请确认并编辑设备 {host} 的信息。",
+        "data": {
+          "host": "主机地址",
+          "name": "名称",
+          "model": "设备型号"
+        }
+      }
+    },
+    "error": {
+      "invalid_host": "IP 地址格式不正确",
+      "cannot_connect": "设备不可达或连接失败"
+    },
+    "abort": {
+      "already_configured": "此设备已配置"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Konke 选项",
+        "data": {
+          "scan_interval": "扫描间隔（秒）"
+        }
+      }
+    }
+  }
+}
