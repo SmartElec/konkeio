@@ -1,8 +1,8 @@
 """Konke 遥控器平台（基于 Config Entry）
 实现要点：
 - 依据设备能力自动创建 IR/RF 两个 Remote 实体（若设备支持）
-- 兼容 Home Assistant 标准服务：remote.send_command / remote.learn_command
-- 兼容旧版命令格式 IR_1001/RF_1001，同时支持仅槽位编号 "1001"
+- 支持 Home Assistant 标准服务：remote.send_command / remote.learn_command
+- 支持 IR/RF 命令与槽位编号格式
 
 注意：
 - 标准 Remote 实体需实现 async_send_command/async_learn_command 以配合内置服务调用。
@@ -54,7 +54,7 @@ async def async_setup_entry(
     except Exception as err:  # noqa: BLE001
         raise ConfigEntryNotReady(f"Konke remote device not reachable: {host}") from err
 
-    # 计算并持久化 IR/RF 的唯一ID（优先 MAC，否则回退入口标题/host 以兼容旧版）
+    # 计算并持久化 IR/RF 的唯一ID（优先 MAC，否则回退入口标题/host）
     base_id = getattr(device, "mac", None) or name
     new_data = dict(entry.data)
     changed = False
@@ -175,17 +175,22 @@ class KonkeRemote(RemoteEntity):
     async def async_send_command(self, command: Iterable[str], **kwargs: Any) -> None:
         """发送命令到设备。
         参数：
-        - command: 命令名称列表。此集成采用“槽位编号”字符串（如 "1001"），亦兼容旧格式（如 "IR_1001"/"RF_1001"）。
+        - command: 命令名称列表。此集成采用“槽位编号”字符串（如 "1001"），同时支持 "IR_1001"/"RF_1001" 格式。
         - kwargs: 可能包含 num_repeats/delay_secs 等（由 HA 标准服务传入）。
         实现逻辑：
         1. 针对每个命令项解析出槽位编号（若带类型前缀且与本实体不符，将忽略并告警）。
         2. 根据实体类型调用设备发射接口（ir_emit / rf_emit）。
         """
-        # 兼容：若服务未传入或传入 None，按默认值处理
+        # 默认值处理：若服务未传入或传入 None
         num_repeats_raw = kwargs.get("num_repeats", 1)
         num_repeats = int(num_repeats_raw or 1)
         delay_raw = kwargs.get("delay_secs", 0.4)
         delay = float(delay_raw or 0.4)
+
+        # 设备离线则直接跳过，避免误判
+        if not getattr(self._device, "is_online", False):
+            _LOGGER.warning("Device offline, skip sending command for %s", self.entity_id)
+            return
 
         for _ in range(max(1, num_repeats)):
             for item in command:
@@ -197,7 +202,13 @@ class KonkeRemote(RemoteEntity):
                 if ctype and ctype != self._type:
                     _LOGGER.warning("Command type mismatch for %s: %s", self.entity_id, item)
                     continue
-                await self._emit(slot)
+                # 发射命令，捕获离线异常并避免误判
+                from pykonkeio.error import DeviceOffline
+                try:
+                    await self._emit(slot)
+                except DeviceOffline:
+                    _LOGGER.warning("Emit failed (device offline) for %s slot %s", self.entity_id, slot)
+                    continue
                 await asyncio.sleep(delay)
 
     # -------------------- 学习命令 --------------------
