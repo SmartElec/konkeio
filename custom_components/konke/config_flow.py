@@ -23,7 +23,7 @@ from homeassistant.core import callback
 from homeassistant.data_entry_flow import FlowResult
 from homeassistant.exceptions import HomeAssistantError
 
-from .const import DOMAIN, CONF_HOST
+from .const import DOMAIN, CONF_HOST, DEFAULT_SCAN_INTERVAL
 from pykonkeio.manager import get_device
 from pykonkeio.error import DeviceOffline
 
@@ -283,7 +283,7 @@ def _guess_subnet_cidr() -> str:
 # Options Flow 的输入表单（示例：可扩展更多可调项）
 OPTIONS_SCHEMA = vol.Schema(
     {
-        vol.Optional("scan_interval", default=30): int,
+        vol.Optional("scan_interval", default=DEFAULT_SCAN_INTERVAL): int,
     }
 )
 
@@ -340,7 +340,7 @@ class KonkeConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             data = {
                 CONF_HOST: host,
                 "model": model,
-                "scan_interval": 30,
+                "scan_interval": DEFAULT_SCAN_INTERVAL,
             }
             return self.async_create_entry(title=name, data=data)
 
@@ -483,7 +483,7 @@ class KonkeConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         data = {
             CONF_HOST: host,
             "model": model,
-            "scan_interval": 30,
+            "scan_interval": DEFAULT_SCAN_INTERVAL,
         }
         return self.async_create_entry(title=name, data=data)
 
@@ -516,24 +516,17 @@ class KonkeOptionsFlowWithReload(config_entries.OptionsFlowWithReload):
         2. 保存时，为避免 data/options 重复，演示直接更新 config_entry.data，让 options 为空。
         """
         if user_input is not None:
-            # 读取原始 data（用于保留首次配置的关键字段，例如 host/model）
-            base_data = dict(self.config_entry.data)
-            # 更新可调项（示例：扫描间隔）
-            base_data["scan_interval"] = user_input.get("scan_interval", 30)
-
-            # 将变更写回到 config_entry.data，保持 options 为空，避免重复数据来源
-            self.hass.config_entries.async_update_entry(
-                self.config_entry,
-                data=base_data,
-                options=self.config_entry.options,
-            )
-            # 返回空数据创建 entry，表示本次 options 不写入 options 字段（保持统一来源）
-            return self.async_create_entry(title="", data={})
+            # 写入 options：只保存可调项，数据来源统一为 options
+            options = {
+                "scan_interval": int(user_input.get("scan_interval", DEFAULT_SCAN_INTERVAL)),
+            }
+            return self.async_create_entry(title="", data=options)
 
         # 建议值优先使用 options，其次使用 data
         suggested = {
             "scan_interval": self.config_entry.options.get(
-                "scan_interval", self.config_entry.data.get("scan_interval", 30)
+                "scan_interval",
+                self.config_entry.data.get("scan_interval", DEFAULT_SCAN_INTERVAL),
             ),
         }
         return self.async_show_form(
