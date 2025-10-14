@@ -13,4 +13,3 @@ DEFAULT_SCAN_INTERVAL = 30
 
 # 配置字段常量（用于 Config Flow）
 CONF_HOST = "host"
-CONF_TOKEN = "token"
