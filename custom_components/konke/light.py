@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 from typing import Any, Iterable
+import asyncio
 
 from homeassistant.components.light import (
     ATTR_BRIGHTNESS,
@@ -29,7 +30,7 @@ from .const import DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
 
-# 统一的型号常量（保持与老版本一致，小写）
+# 统一的型号常量（统一小写）
 MODEL_KLIGHT = "klight"
 MODEL_KBULB = "kbulb"
 MODEL_K2_LIGHT = "k2_light"
@@ -279,6 +280,31 @@ class KonkeLight(LightEntity):
             if tuple(self._device.color) != tuple(rgb_color):
                 await self._device.set_color(*rgb_color)
 
+        # 发送后校验：短暂等待，主动刷新并确认状态与关键参数
+        from pykonkeio.error import DeviceOffline
+        await asyncio.sleep(0.2)
+        try:
+            await self._device.update(type="light")
+        except DeviceOffline:
+            _LOGGER.warning("Verification skipped, device offline %s", self.entity_id)
+            return
+        if not self.is_on:
+            _LOGGER.warning("Turn on verification failed for %s", self.entity_id)
+        if ATTR_BRIGHTNESS in kwargs and self._model in (MODEL_KBULB, MODEL_KLIGHT):
+            target = int(round(kwargs[ATTR_BRIGHTNESS] * 100 / 255))
+            if int(getattr(self._device, "brightness", 0)) != target:
+                _LOGGER.warning("Brightness verification failed for %s: %s!=%s", self.entity_id, getattr(self._device, "brightness", None), target)
+        if (ATTR_COLOR_TEMP_KELVIN in kwargs or "color_temp" in kwargs) and self._model == MODEL_KBULB:
+            # 验证 ct（开尔文），若用户传 mired 已转换
+            expected_kelvin = None
+            if ATTR_COLOR_TEMP_KELVIN in kwargs:
+                expected_kelvin = int(kwargs[ATTR_COLOR_TEMP_KELVIN])
+            elif "color_temp" in kwargs:
+                from homeassistant.util.color import color_temperature_mired_to_kelvin as mired_to_kelvin
+                expected_kelvin = int(mired_to_kelvin(kwargs["color_temp"]))
+            if expected_kelvin is not None and int(getattr(self._device, "ct", 0)) != expected_kelvin:
+                _LOGGER.warning("Color temperature verification failed for %s: %s!=%s", self.entity_id, getattr(self._device, "ct", None), expected_kelvin)
+
     async def async_turn_off(self, **kwargs: Any) -> None:
         """关闭灯。"""
         if self._model == MODEL_K2_LIGHT:
@@ -287,10 +313,21 @@ class KonkeLight(LightEntity):
             await self._device.turn_off()
         _LOGGER.debug("Turn off light %s", getattr(self._device, "ip", ""))
 
+        # 发送后校验：短暂等待，主动刷新并确认状态
+        from pykonkeio.error import DeviceOffline
+        await asyncio.sleep(0.2)
+        try:
+            await self._device.update(type="light")
+        except DeviceOffline:
+            _LOGGER.warning("Verification skipped, device offline %s", self.entity_id)
+            return
+        if self.is_on:
+            _LOGGER.warning("Turn off verification failed for %s", self.entity_id)
+
     async def async_update(self) -> None:
         """主动拉取一次设备状态。
         说明：
-        - 直接调用设备 update 接口，保持与老版本一致的行为。
+- 直接调用设备 update 接口，确保状态及时更新。
         - 若后续改用 DataUpdateCoordinator，可删除 should_poll 并继承 CoordinatorEntity。
         """
         from pykonkeio.error import DeviceOffline
