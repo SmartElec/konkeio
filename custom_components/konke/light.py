@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import logging
 from typing import Any, Iterable
+import time
 import asyncio
 
 from homeassistant.components.light import (
@@ -25,6 +26,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN
 
@@ -61,26 +63,11 @@ async def async_setup_entry(
         _LOGGER.debug("Skip light platform for model=%s host=%s", model, host)
         return
 
-    # 创建设备对象（依据型号）
-    device = None
-    if model == MODEL_KLIGHT:
-        from pykonkeio.device import KLight
-
-        device = KLight(host)
-    elif model == MODEL_KBULB:
-        from pykonkeio.device import KBulb
-
-        device = KBulb(host)
-    else:
-        from pykonkeio.device import K2
-
-        device = K2(host)
-
-    # 预拉取一次状态，尽量拿到 MAC；不可达则延迟加载由 HA 重试
-    try:
-        await device.update()
-    except Exception as err:  # noqa: BLE001
-        raise ConfigEntryNotReady(f"Konke light device not reachable: {host}") from err
+    # 从入口共享设备与协调器
+    device = data.get("device")
+    coordinator = data.get("coordinator")
+    if device is None or coordinator is None:
+        raise ConfigEntryNotReady("Konke shared device/coordinator not ready")
 
     # 计算唯一ID（优先 MAC；K2_Light 追加 :light；若无则回退 host:light），并将其持久化到 ConfigEntry
     # 目的：
@@ -104,12 +91,13 @@ async def async_setup_entry(
         hass.config_entries.async_update_entry(entry, data=new_data, options=entry.options)
         _LOGGER.debug("Persist new uid for light: %s (%s %s)", uid, model, host)
 
-    entity = KonkeLight(device, name, model, uid)
+    entity = KonkeLight(coordinator, device, name, model, uid)
     async_add_entities([entity])
     _LOGGER.debug("Init %s %s %s", model, host, entity.unique_id)
+    # 由 DataUpdateCoordinator 接管刷新，无需设备级或系统级定时器
 
 
-class KonkeLight(LightEntity):
+class KonkeLight(CoordinatorEntity, LightEntity):
     """Konke 灯光实体。
 
     说明：
@@ -120,7 +108,7 @@ class KonkeLight(LightEntity):
     - 设备状态获取与控制通过 pykonkeio 提供的设备对象完成。
     """
 
-    def __init__(self, device: Any, name: str, model: str, uid: str) -> None:
+    def __init__(self, coordinator, device: Any, name: str, model: str, uid: str) -> None:
         """初始化实体。
         参数：
         - device: pykonkeio 创建设备实例
@@ -130,10 +118,13 @@ class KonkeLight(LightEntity):
         实现：
         - 将唯一ID固定到 _uid，避免后续因设备属性刷新导致唯一ID变化。
         """
+        super().__init__(coordinator)
         self._device = device
         self._name = name
         self._model = model
         self._uid = uid
+        self._optimistic_state: bool | None = None
+        self._optimistic_until: float = 0.0
 
     @property
     def device_info(self) -> DeviceInfo:
@@ -153,10 +144,7 @@ class KonkeLight(LightEntity):
 
     @property
     def available(self) -> bool:
-        """实体是否可用。
-        逻辑：直接返回底层设备在线状态。
-        """
-        return self._device.is_online
+        return bool(getattr(self._device, "is_online", False)) and bool(self.coordinator.last_update_success)
 
     @property
     def unique_id(self) -> str:
@@ -171,8 +159,18 @@ class KonkeLight(LightEntity):
     @property
     def is_on(self) -> bool:
         """灯是否开启。"""
+        if self._optimistic_state is not None and time.monotonic() < self._optimistic_until:
+            return self._optimistic_state
+        self._optimistic_state = None
+        data = self.coordinator.data or {}
         if self._model == MODEL_K2_LIGHT:
+            val = data.get("light_status")
+            if isinstance(val, str):
+                return val == "open"
             return self._device.light_status == "open"
+        val = data.get("status")
+        if isinstance(val, str):
+            return val == "open"
         return self._device.status == "open"
 
     # ==================== 颜色模式与能力声明（新版接口） ====================
@@ -207,7 +205,12 @@ class KonkeLight(LightEntity):
     def brightness(self) -> int | None:
         """亮度，0-255。"""
         if self._model in (MODEL_KBULB, MODEL_KLIGHT):
-            return int(self._device.brightness / 100 * 255)
+            data = self.coordinator.data or {}
+            b = data.get("brightness")
+            src = b if isinstance(b, (int, float)) else getattr(self._device, "brightness", None)
+            if src is None:
+                return None
+            return int(int(src) / 100 * 255)
         return None
 
     @property
@@ -215,7 +218,10 @@ class KonkeLight(LightEntity):
         """HS 颜色值。"""
         if self._model == MODEL_KLIGHT:
             from homeassistant.util.color import color_RGB_to_hs as RGB_to_hs
-
+            data = self.coordinator.data or {}
+            rgb = data.get("color")
+            if isinstance(rgb, (list, tuple)) and len(rgb) == 3:
+                return RGB_to_hs(*rgb)
             return RGB_to_hs(*self._device.color)
         return None
 
@@ -223,6 +229,10 @@ class KonkeLight(LightEntity):
     def color_temp_kelvin(self) -> int | None:
         """当前色温（开尔文）。"""
         if self._model == MODEL_KBULB:
+            data = self.coordinator.data or {}
+            ct = data.get("ct")
+            if isinstance(ct, (int, float)):
+                return int(ct)
             return int(self._device.ct)
         return None
 
@@ -254,16 +264,20 @@ class KonkeLight(LightEntity):
             else:
                 await self._device.turn_on()
 
+        new_data = dict(self.coordinator.data or {})
+
         if ATTR_BRIGHTNESS in kwargs and self._model in (MODEL_KBULB, MODEL_KLIGHT):
             target = int(round(kwargs[ATTR_BRIGHTNESS] * 100 / 255))
             if int(self._device.brightness) != target:
                 await self._device.set_brightness(target)
+            new_data["brightness"] = target
 
         # 优先使用新属性：开尔文值
         if ATTR_COLOR_TEMP_KELVIN in kwargs and self._model == MODEL_KBULB:
             kelvin = int(kwargs[ATTR_COLOR_TEMP_KELVIN])
             if int(self._device.ct) != kelvin:
                 await self._device.set_ct(kelvin)
+            new_data["ct"] = kelvin
         # 兼容旧属性：mired 值（无需导入废弃常量，直接按键名判断）
         elif "color_temp" in kwargs and self._model == MODEL_KBULB:
             from homeassistant.util.color import color_temperature_mired_to_kelvin as mired_to_kelvin
@@ -271,6 +285,7 @@ class KonkeLight(LightEntity):
             kelvin = int(mired_to_kelvin(kwargs["color_temp"]))
             if int(self._device.ct) != kelvin:
                 await self._device.set_ct(kelvin)
+            new_data["ct"] = kelvin
 
         if ATTR_HS_COLOR in kwargs and self._model == MODEL_KLIGHT:
             from homeassistant.util.color import color_hs_to_RGB as hs_to_RGB
@@ -279,31 +294,22 @@ class KonkeLight(LightEntity):
             rgb_color = hs_to_RGB(*hs_color)
             if tuple(self._device.color) != tuple(rgb_color):
                 await self._device.set_color(*rgb_color)
+            new_data["color"] = list(rgb_color)
 
-        # 发送后校验：短暂等待，主动刷新并确认状态与关键参数
-        from pykonkeio.error import DeviceOffline
-        await asyncio.sleep(0.2)
-        try:
-            await self._device.update(type="light")
-        except DeviceOffline:
-            _LOGGER.warning("Verification skipped, device offline %s", self.entity_id)
-            return
-        if not self.is_on:
-            _LOGGER.warning("Turn on verification failed for %s", self.entity_id)
-        if ATTR_BRIGHTNESS in kwargs and self._model in (MODEL_KBULB, MODEL_KLIGHT):
-            target = int(round(kwargs[ATTR_BRIGHTNESS] * 100 / 255))
-            if int(getattr(self._device, "brightness", 0)) != target:
-                _LOGGER.warning("Brightness verification failed for %s: %s!=%s", self.entity_id, getattr(self._device, "brightness", None), target)
-        if (ATTR_COLOR_TEMP_KELVIN in kwargs or "color_temp" in kwargs) and self._model == MODEL_KBULB:
-            # 验证 ct（开尔文），若用户传 mired 已转换
-            expected_kelvin = None
-            if ATTR_COLOR_TEMP_KELVIN in kwargs:
-                expected_kelvin = int(kwargs[ATTR_COLOR_TEMP_KELVIN])
-            elif "color_temp" in kwargs:
-                from homeassistant.util.color import color_temperature_mired_to_kelvin as mired_to_kelvin
-                expected_kelvin = int(mired_to_kelvin(kwargs["color_temp"]))
-            if expected_kelvin is not None and int(getattr(self._device, "ct", 0)) != expected_kelvin:
-                _LOGGER.warning("Color temperature verification failed for %s: %s!=%s", self.entity_id, getattr(self._device, "ct", None), expected_kelvin)
+        # 写入开关状态到协调器数据
+        if self._model == MODEL_K2_LIGHT:
+            new_data["light_status"] = "open"
+        else:
+            new_data["status"] = "open"
+        self.coordinator.async_set_updated_data(new_data)
+
+        # 乐观更新开关状态，避免 UI 回弹
+        self._optimistic_state = True
+        self._optimistic_until = time.monotonic() + 2.0
+        self.async_write_ha_state()
+        # 控制后交由协调器统一刷新，避免各实体各自刷新
+        await asyncio.sleep(0.15)
+        await self.coordinator.async_request_refresh()
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """关闭灯。"""
@@ -313,33 +319,54 @@ class KonkeLight(LightEntity):
             await self._device.turn_off()
         _LOGGER.debug("Turn off light %s", getattr(self._device, "ip", ""))
 
-        # 发送后校验：短暂等待，主动刷新并确认状态
-        from pykonkeio.error import DeviceOffline
-        await asyncio.sleep(0.2)
-        try:
-            await self._device.update(type="light")
-        except DeviceOffline:
-            _LOGGER.warning("Verification skipped, device offline %s", self.entity_id)
-            return
-        if self.is_on:
-            _LOGGER.warning("Turn off verification failed for %s", self.entity_id)
+        # 写入关闭状态到协调器数据
+        new_data = dict(self.coordinator.data or {})
+        if self._model == MODEL_K2_LIGHT:
+            new_data["light_status"] = "close"
+        else:
+            new_data["status"] = "close"
+        self.coordinator.async_set_updated_data(new_data)
+
+        # 乐观更新开关状态，避免 UI 回弹
+        self._optimistic_state = False
+        self._optimistic_until = time.monotonic() + 2.0
+        self.async_write_ha_state()
+        # 控制后交由协调器统一刷新
+        await asyncio.sleep(0.15)
+        await self.coordinator.async_request_refresh()
 
     async def async_update(self) -> None:
-        """主动拉取一次设备状态。
-        说明：
-- 直接调用设备 update 接口，确保状态及时更新。
-        - 若后续改用 DataUpdateCoordinator，可删除 should_poll 并继承 CoordinatorEntity。
-        """
-        from pykonkeio.error import DeviceOffline
-
-        prev_available = self.available
-        try:
-            await self._device.update(type="light")
-        except DeviceOffline:
-            if prev_available:
-                _LOGGER.warning("Device is offline %s", self.entity_id)
+        """由协调器统一刷新，无需实体主动更新。"""
+        return
 
     @property
     def should_poll(self) -> bool:
-        """启用轮询更新。"""
-        return True
+        """禁用系统轮询，改用协调器统一刷新。"""
+        return False
+
+
+async def _apply_device_interval(device: Any, interval: int) -> None:
+    """尽力将扫描间隔下发到设备层，避免使用系统定时器。
+    兼容不同 SDK 的方法命名：优先调用 set_scan_interval / set_update_interval / set_poll_interval；
+    若不存在这些方法，尝试设置属性 scan_interval。
+    """
+    try_methods = ("set_scan_interval", "set_update_interval", "set_poll_interval")
+    for m in try_methods:
+        if hasattr(device, m):
+            func = getattr(device, m)
+            try:
+                if asyncio.iscoroutinefunction(func):
+                    await func(interval)
+                else:
+                    func(interval)
+                _LOGGER.debug("Applied device interval via %s=%s", m, interval)
+                return
+            except Exception:  # noqa: BLE001
+                continue
+    # 属性降级方案
+    if hasattr(device, "scan_interval"):
+        try:
+            setattr(device, "scan_interval", interval)
+            _LOGGER.debug("Applied device scan_interval attribute=%s", interval)
+        except Exception:  # noqa: BLE001
+            pass
