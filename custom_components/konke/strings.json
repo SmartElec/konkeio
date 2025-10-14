@@ -1,0 +1,55 @@
+{
+  "config": {
+    "step": {
+      "user": {
+        "title": "Konke setup",
+        "description": "Choose how to set up the integration.",
+        "menu_options": {
+          "manual": "Manual add",
+          "discover": "Auto discovery"
+        }
+      },
+      "manual": {
+        "title": "Manual device setup",
+        "data": {
+          "host": "Host",
+          "model": "Model",
+          "name": "Name"
+        }
+      },
+      "discover_pick": {
+        "title": "Select discovered device",
+        "data": {
+          "pick": "Device"
+        }
+      }
+      ,
+      "discover_confirm": {
+        "title": "Confirm discovered device",
+        "description": "Review and edit details for {host} before adding.",
+        "data": {
+          "host": "Host",
+          "name": "Name",
+          "model": "Model"
+        }
+      }
+    },
+    "error": {
+      "invalid_host": "Invalid IP address",
+      "cannot_connect": "Cannot connect to device"
+    },
+    "abort": {
+      "already_configured": "Device already configured"
+    }
+  },
+  "options": {
+    "step": {
+      "init": {
+        "title": "Konke options",
+        "data": {
+          "scan_interval": "Scan interval (seconds)"
+        }
+      }
+    }
+  }
+}
