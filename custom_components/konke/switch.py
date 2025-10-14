@@ -1,14 +1,15 @@
 """Konke 插座/电源排插平台（基于 Config Entry）
 实现要点：
-- 兼容老版本的单口插座 / 多口电源排插 / USB 口控制与功率读取
+- 支持单口插座/多口电源排插，包含 USB 控制与功率读取
 - 通过 pykonkeio.manager.get_device 获取设备实例
-- 保留主动轮询（should_poll=True），与老版本行为一致
+- 使用主动轮询（should_poll=True）
 """
 from __future__ import annotations
 
 import logging
 import time
 from typing import Any
+import asyncio
 
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.config_entries import ConfigEntry
@@ -20,7 +21,7 @@ from .const import DOMAIN
 
 _LOGGER = logging.getLogger(__name__)
 
-# 型号集合（与老版本保持一致，小写）
+# 型号集合（统一小写）
 MODEL_K1 = ["smart plugin", "k1"]
 MODEL_K2 = ["k2", "k2 pro"]
 MODEL_MINIK = ["minik", "minik pro"]
@@ -154,11 +155,39 @@ class KonkeOutlet(SwitchEntity):
         """打开插座。"""
         await self._device.turn_on()
         _LOGGER.debug("Turn on outlet %s", self.unique_id)
+        # 发送后校验：短暂等待，主动刷新并确认状态
+        from pykonkeio.error import DeviceOffline
+        await asyncio.sleep(0.2)
+        try:
+            await self._device.update(type="relay")
+        except DeviceOffline:
+            _LOGGER.warning("Verification skipped, device offline %s", self.entity_id)
+            return
+        if getattr(self._device, "status", None) != "open":
+            _LOGGER.warning(
+                "Turn on verification failed for %s: status=%s",
+                self.entity_id,
+                getattr(self._device, "status", None),
+            )
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """关闭插座。"""
         await self._device.turn_off()
         _LOGGER.debug("Turn off outlet %s", self.unique_id)
+        # 发送后校验：短暂等待，主动刷新并确认状态
+        from pykonkeio.error import DeviceOffline
+        await asyncio.sleep(0.2)
+        try:
+            await self._device.update(type="relay")
+        except DeviceOffline:
+            _LOGGER.warning("Verification skipped, device offline %s", self.entity_id)
+            return
+        if getattr(self._device, "status", None) == "open":
+            _LOGGER.warning(
+                "Turn off verification failed for %s: status=%s",
+                self.entity_id,
+                getattr(self._device, "status", None),
+            )
 
     async def async_update(self) -> None:
         """同步插座状态。"""
@@ -219,10 +248,38 @@ class KonkeUsbSwitch(SwitchEntity):
     async def async_turn_on(self, **kwargs: Any) -> None:
         await self._device.turn_on_usb()
         _LOGGER.debug("Turn on usb %s", self.unique_id)
+        # 发送后校验：短暂等待，主动刷新并确认状态
+        from pykonkeio.error import DeviceOffline
+        await asyncio.sleep(0.2)
+        try:
+            await self._device.update(type="usb")
+        except DeviceOffline:
+            _LOGGER.warning("Verification skipped, device offline %s", self.entity_id)
+            return
+        if getattr(self._device, "usb_status", None) != "open":
+            _LOGGER.warning(
+                "USB turn on verification failed for %s: status=%s",
+                self.entity_id,
+                getattr(self._device, "usb_status", None),
+            )
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         await self._device.turn_off_usb()
         _LOGGER.debug("Turn off usb %s", self.unique_id)
+        # 发送后校验：短暂等待，主动刷新并确认状态
+        from pykonkeio.error import DeviceOffline
+        await asyncio.sleep(0.2)
+        try:
+            await self._device.update(type="usb")
+        except DeviceOffline:
+            _LOGGER.warning("Verification skipped, device offline %s", self.entity_id)
+            return
+        if getattr(self._device, "usb_status", None) == "open":
+            _LOGGER.warning(
+                "USB turn off verification failed for %s: status=%s",
+                self.entity_id,
+                getattr(self._device, "usb_status", None),
+            )
 
     async def async_update(self) -> None:
         from pykonkeio.error import DeviceOffline
@@ -267,15 +324,71 @@ class KonkePowerStrip:
 
     async def async_turn_on(self, index: int) -> None:
         await self._device.turn_on(index)
+        # 发送后校验：短暂等待，主动刷新并确认该插口状态
+        from pykonkeio.error import DeviceOffline
+        await asyncio.sleep(0.2)
+        try:
+            await self._device.update()
+        except DeviceOffline:
+            _LOGGER.warning("Verification skipped, device offline %s", self.unique_id)
+            return
+        if not self.get_status(index):
+            _LOGGER.warning(
+                "Power strip turn on verification failed for %s outlet %s",
+                self.unique_id,
+                index + 1,
+            )
 
     async def async_turn_off(self, index: int) -> None:
         await self._device.turn_off(index)
+        # 发送后校验：短暂等待，主动刷新并确认该插口状态
+        from pykonkeio.error import DeviceOffline
+        await asyncio.sleep(0.2)
+        try:
+            await self._device.update()
+        except DeviceOffline:
+            _LOGGER.warning("Verification skipped, device offline %s", self.unique_id)
+            return
+        if self.get_status(index):
+            _LOGGER.warning(
+                "Power strip turn off verification failed for %s outlet %s",
+                self.unique_id,
+                index + 1,
+            )
 
     async def async_turn_on_usb(self, index: int) -> None:
         await self._device.turn_on_usb(index)
+        # 发送后校验：短暂等待，主动刷新并确认该 USB 状态
+        from pykonkeio.error import DeviceOffline
+        await asyncio.sleep(0.2)
+        try:
+            await self._device.update()
+        except DeviceOffline:
+            _LOGGER.warning("Verification skipped, device offline %s", self.unique_id)
+            return
+        if not self.get_usb_status(index):
+            _LOGGER.warning(
+                "Power strip USB turn on verification failed for %s usb %s",
+                self.unique_id,
+                index + 1,
+            )
 
     async def async_turn_off_usb(self, index: int) -> None:
         await self._device.turn_off_usb(index)
+        # 发送后校验：短暂等待，主动刷新并确认该 USB 状态
+        from pykonkeio.error import DeviceOffline
+        await asyncio.sleep(0.2)
+        try:
+            await self._device.update()
+        except DeviceOffline:
+            _LOGGER.warning("Verification skipped, device offline %s", self.unique_id)
+            return
+        if self.get_usb_status(index):
+            _LOGGER.warning(
+                "Power strip USB turn off verification failed for %s usb %s",
+                self.unique_id,
+                index + 1,
+            )
 
     async def async_update(self) -> None:
         from pykonkeio.error import DeviceOffline
