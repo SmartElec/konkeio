@@ -6,17 +6,18 @@
 - 安装位置：/custom_components/konke/
 
 ## 功能特性
-- UI 配置新增设备（host、型号，可选 token）
+- UI 配置新增设备（host、型号）
 - 自动按型号创建实体：
   - 灯光：KLight（亮度+颜色）、KBulb（亮度+色温）、K2_Light（开关）
   - 开关/排插：K1/K2/K2 Pro/MiniK/MiniK Pro/MUL/MicMUL 等
   - 遥控器：IR/RF（仅设备支持时创建）
-- 选项（Options）支持调整 scan_interval（刷新间隔）
+- 选项（Options）提供 scan_interval（设备内部轮询间隔），首次添加设备时按此值下发到设备；后续可在选项中修改（非系统级定时器）。
 - 配置表单阶段进行 IP 格式与设备连通性校验（不可达则阻止提交并提示错误）
 - 配置条目的唯一 ID 使用 host，避免重复添加同一设备
 - 首次加载设备不可达时延迟实体创建（由系统自动重试），避免产生空实体
+- 支持自动发现：无需填写，默认按本机网段（如 `192.168.x.0/24`）自动扫描局域网并识别型号；启用集成时可选择“自动发现”或“手动添加”
 - 兼容与修复：
-+ 行为与兼容性：
+  行为与兼容性：
   - 灯光实体稳定 unique_id（优先使用 MAC，K2_Light 追加 :light，若无 MAC 回退为 host:light），并提供 device_info 聚合
   - 避免为不支持 IR/RF 的设备创建“遥控”占位实体
   - 仅为开关/排插型号创建开关实体，避免灯泡被误创建开关实体
@@ -34,12 +35,11 @@
 - 当前代码已适配上述改动，无需用户侧额外操作。
 
 ## 安装步骤
-1. 将 /custom_components/konke/ 整个文件夹复制到 Home Assistant 配置目录的 custom_components/konke/ 下。
+1. 将仓库中的 `custom_components/konke/` 整个文件夹复制到 Home Assistant 配置目录的 `custom_components/konke/` 下（Docker 路径通常为 `/config/custom_components/konke/`）。
 2. 重启 Home Assistant。
 3. 前往“设置 → 设备与服务 → 添加集成”，搜索 Konke，按向导输入：
    - Host（必填）
    - Model（必选：klight、kbulb、k2_light、k1、k2、k2 pro、minik、minik pro、mul、micmul）
-   - Token（可选，目前平台未使用，留空即可）
 4. 添加完成后，系统会根据型号仅加载对应的平台与实体。
 
 ## 选项（Options）
@@ -54,20 +54,18 @@
 - 开关/排插
   - 单口插座与多口排插（含 USB 口）均可控；多口排插会创建多个 Outlet 实体
 - 遥控器（仅支持设备）
-  - 发送命令服务：remote.send_command（支持 num_repeats、delay_secs，默认值容错）
+  - 发送命令服务：remote.send_command（支持 num_repeats、delay_secs，默认值容错；命令使用槽位编号，如 "1001"，或前缀格式 "IR_1001"/"RF_1001"）
   - 学习命令服务：remote.learn_command（严格校验 command_type，兼容旧格式槽位编号）
 
 ## 常见问题（FAQ）
 - 添加灯泡后出现多余实体？
-- 说明：本集成不会为灯泡创建“遥控”和“开关”实体；如仍看到旧实体，可能是旧版本遗留，请在“实体”中删除不可用的遗留实体或重新加载集成。
+- 说明：本集成不会为灯泡创建“遥控”和“开关”实体；如看到非预期实体，可在“实体”中删除不可用实体或重新加载集成。
 - 灯泡没有唯一标识符？
 - 说明：添加时会预拉取设备状态获取 MAC，并固定 unique_id；若设备不提供 MAC，则回退为 host:light。
-- Token 是否必须？
-  - 不是。目前平台未使用 token，可留空；保留该字段是为后续可能的鉴权做准备。
 
 ## 目录结构
 ```
-config/
+/config/
   └── custom_components/
       └── konke/
           ├── __init__.py
@@ -76,35 +74,33 @@ config/
           ├── config_flow.py
           ├── light.py
           ├── switch.py
-          └── remote.py
+          ├── remote.py
+          ├── strings.json
+          └── translations/
+              ├── en.json
+              └── zh-Hans.json
 ```
 
 ## 开发者说明
 - 遵循 Home Assistant 最佳实践：Config Entries + Options Flow
-- 使用 LightEntity/ColorMode 声明能力；主动轮询 should_poll=True（可后续切换 DataUpdateCoordinator）
+ - 使用 LightEntity/ColorMode 声明能力；实体继承 CoordinatorEntity 并使用 DataUpdateCoordinator，should_poll=False，统一从协调器读取状态
 - 安全实践：不记录敏感信息，不提交密钥
-
-## 变更摘要（相对旧版）
-- remote.py：移除不支持 IR/RF 的占位实体；命令格式兼容与容错
-- switch.py：仅为开关/排插型号创建实体，避免灯泡误创建
-- light.py：unique_id 稳定化，按型号限制亮度/色温/颜色属性返回
-- manifest.json：iot_class 与元数据对齐
 
 ## 例子：遥控服务调用（YAML）
 ```yaml
 service: remote.send_command
 data:
   entity_id: remote.konke_ir
-  command: "power"
-  num_repeats: 2      # 可选，默认容错
-  delay_secs: 0.4     # 可选，默认容错
+  command: ["1001"]   # 槽位编号；或使用前缀 ["IR_1001"]
+  num_repeats: 2       # 可选，默认容错
+  delay_secs: 0.4      # 可选，默认容错
 ```
 
 ```yaml
 service: remote.learn_command
 data:
   entity_id: remote.konke_ir
-  command_type: ir     # 保持严格校验
-  slot: 1              # 兼容仅传槽位编号的旧格式
-  timeout: 30          # 可选，默认容错
+  command_type: ir      # 保持严格校验
+  command: ["1001"]    # 学习的槽位编号列表
+  timeout: 30           # 可选，默认容错
 ```
