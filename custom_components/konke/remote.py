@@ -1,12 +1,8 @@
 """Konke 遥控器平台（基于 Config Entry）
 实现要点：
 - 依据设备能力自动创建 IR/RF 两个 Remote 实体（若设备支持）
-- 支持 Home Assistant 标准服务：remote.send_command / remote.learn_command
-- 支持 IR/RF 命令与槽位编号格式
-
-注意：
-- 标准 Remote 实体需实现 async_send_command/async_learn_command 以配合内置服务调用。
-  参考开发者文档 Remote entity 方法定义与说明。
+- 复用入口共享的设备与 DataUpdateCoordinator 统一刷新
+- 发送/学习命令后请求协调器刷新，保持状态一致
 """
 from __future__ import annotations
 
@@ -19,6 +15,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN
 
@@ -36,23 +33,19 @@ async def async_setup_entry(
 ) -> None:
     """基于 Config Entry 加载遥控器实体。
     实现逻辑：
-    1. 读取 host/model，并通过 pykonkeio.manager.get_device 创建设备对象；初次尝试 update 以尽量拿到 MAC。
-    2. 为 IR/RF 分别计算并“持久化一次”的唯一ID（优先使用 MAC；若无则回退入口标题/host），写入 ConfigEntry.data。
-    3. 创建实体时使用持久化的唯一ID，确保在设备离线/恢复、集成重载后 unique_id 不变，从根源杜绝重复实体。
+    1. 读取 host/model，并从入口数据复用设备与协调器；
+    2. 为 IR/RF 分别计算并“持久化一次”的唯一ID（优先使用 MAC；若无则回退入口标题/host）；
+    3. 创建实体时使用持久化的唯一ID，确保重载后 unique_id 不变，避免重复实体。
     """
-    from pykonkeio.manager import get_device
-
     data = hass.data[DOMAIN][entry.entry_id]
     host: str = data.get("host")
     model: str = (entry.data.get("model") or "").lower()
     name: str = entry.title or host
+    device = data.get("device")
+    coordinator = data.get("coordinator")
 
-    device = get_device(host, model)
-    # 预拉取一次状态，尽量拿到 MAC；不可达则延迟加载由 HA 重试
-    try:
-        await device.update()
-    except Exception as err:  # noqa: BLE001
-        raise ConfigEntryNotReady(f"Konke remote device not reachable: {host}") from err
+    if device is None or coordinator is None:
+        raise ConfigEntryNotReady("Konke shared device/coordinator not ready")
 
     # 计算并持久化 IR/RF 的唯一ID（优先 MAC，否则回退入口标题/host）
     base_id = getattr(device, "mac", None) or name
@@ -73,10 +66,10 @@ async def async_setup_entry(
     entities: list[RemoteEntity] = []
     if getattr(device, "is_support_ir", False):
         uid_ir = new_data.get("uid_remote_ir") or f"{base_id}:IR"
-        entities.append(KonkeRemote(device, f"{name} IR", TYPE_IR, uid_ir))
+        entities.append(KonkeRemote(coordinator, device, f"{name} IR", TYPE_IR, uid_ir))
     if getattr(device, "is_support_rf", False):
         uid_rf = new_data.get("uid_remote_rf") or f"{base_id}:RF"
-        entities.append(KonkeRemote(device, f"{name} RF", TYPE_RF, uid_rf))
+        entities.append(KonkeRemote(coordinator, device, f"{name} RF", TYPE_RF, uid_rf))
 
     # --- 不为不支持 IR/RF 的设备创建占位实体，避免灯泡等设备出现多余遥控实体 ---
     if not entities:
@@ -84,9 +77,10 @@ async def async_setup_entry(
         return
 
     async_add_entities(entities)
+    # 刷新由 DataUpdateCoordinator 接管，无需设备级/系统轮询
 
 
-class KonkeRemote(RemoteEntity):
+class KonkeRemote(CoordinatorEntity, RemoteEntity):
     """Konke IR/RF 遥控器实体。
 
     说明：
@@ -95,7 +89,7 @@ class KonkeRemote(RemoteEntity):
     - 本类的 unique_id 采用“在加载时持久化一次”的策略，由 async_setup_entry 计算并传入，后续不再改变，确保不会出现重复实体。
     """
 
-    def __init__(self, device: Any, name: str, remote_type: str, uid: str) -> None:
+    def __init__(self, coordinator, device: Any, name: str, remote_type: str, uid: str) -> None:
         """初始化实体。
         参数：
         - device: pykonkeio 设备实例
@@ -105,6 +99,7 @@ class KonkeRemote(RemoteEntity):
         行为说明：
         - 将唯一ID固定到 _uid，避免后续因设备属性刷新/MAC 获取变化导致唯一ID改变。
         """
+        super().__init__(coordinator)
         self._name = name
         self._device = device
         self._type = remote_type
@@ -144,9 +139,18 @@ class KonkeRemote(RemoteEntity):
         return self._name
 
     @property
+    def should_poll(self) -> bool:
+        return False
+
+    @property
     def available(self) -> bool:
-        """是否可用：设备在线且支持对应类型。"""
-        if not getattr(self._device, "is_online", False):
+        online = False
+        data = self.coordinator.data or {}
+        if isinstance(data.get("online"), bool):
+            online = data["online"]
+        else:
+            online = getattr(self._device, "is_online", False)
+        if not (online and self.coordinator.last_update_success):
             return False
         if self._type == TYPE_IR:
             return getattr(self._device, "is_support_ir", False)
@@ -157,19 +161,16 @@ class KonkeRemote(RemoteEntity):
     @property
     def is_on(self) -> bool:
         """是否开启：遥控器实体以设备在线与否表示。"""
+        data = self.coordinator.data or {}
+        val = data.get("online")
+        if isinstance(val, bool):
+            return val
         return getattr(self._device, "is_online", False)
 
     # -------------------- 状态刷新 --------------------
     async def async_update(self) -> None:
-        """主动刷新一次设备状态。"""
-        from pykonkeio.error import DeviceOffline
-
-        prev_available = self.available
-        try:
-            await self._device.update()
-        except DeviceOffline:
-            if prev_available:
-                _LOGGER.warning("Device is offline %s", self.unique_id)
+        """由协调器统一刷新，无需实体主动更新。"""
+        return
 
     # -------------------- 发送命令 --------------------
     async def async_send_command(self, command: Iterable[str], **kwargs: Any) -> None:
@@ -180,8 +181,8 @@ class KonkeRemote(RemoteEntity):
         实现逻辑：
         1. 针对每个命令项解析出槽位编号（若带类型前缀且与本实体不符，将忽略并告警）。
         2. 根据实体类型调用设备发射接口（ir_emit / rf_emit）。
+        3. 发射完成后请求一次协调器刷新。
         """
-        # 默认值处理：若服务未传入或传入 None
         num_repeats_raw = kwargs.get("num_repeats", 1)
         num_repeats = int(num_repeats_raw or 1)
         delay_raw = kwargs.get("delay_secs", 0.4)
@@ -211,6 +212,8 @@ class KonkeRemote(RemoteEntity):
                     continue
                 await asyncio.sleep(delay)
 
+        await self.coordinator.async_request_refresh()
+
     # -------------------- 学习命令 --------------------
     async def async_learn_command(self, **kwargs: Any) -> None:
         """进入学习模式学习命令。
@@ -220,7 +223,8 @@ class KonkeRemote(RemoteEntity):
         - timeout: 可选，学习超时时间秒，默认 10。
         实现逻辑：
         1. 解析 command 列表为槽位整数；
-        2. 依次调用设备学习接口（ir_learn / rf_learn）。
+        2. 依次调用设备学习接口（ir_learn / rf_learn）；
+        3. 学习完成后请求一次协调器刷新。
         """
         commands: Iterable[str] | None = kwargs.get("command")
         command_type: str | None = kwargs.get("command_type")
@@ -236,7 +240,6 @@ class KonkeRemote(RemoteEntity):
 
         for item in commands:
             parsed = self._parse_command_item(item)
-            # 学习时允许仅槽位编号（无前缀），若有前缀必须匹配
             if not parsed:
                 _LOGGER.warning("Illegal command for learning: %s", item)
                 continue
@@ -247,6 +250,8 @@ class KonkeRemote(RemoteEntity):
             ok = await self._learn(slot, timeout)
             if not ok:
                 _LOGGER.warning("Learn command failed on slot %s", slot)
+
+        await self.coordinator.async_request_refresh()
 
     # -------------------- 工具方法 --------------------
     def _parse_command_item(self, item: str) -> tuple[str | None, int] | None:
