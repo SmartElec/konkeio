@@ -1,14 +1,14 @@
 """Konke 插座/电源排插平台（基于 Config Entry）
 实现要点：
 - 支持单口插座/多口电源排插，包含 USB 控制与功率读取
-- 通过 pykonkeio.manager.get_device 获取设备实例
-- 使用主动轮询（should_poll=True）
+- 通过入口共享的设备与 DataUpdateCoordinator 统一刷新
+- 禁用实体轮询（should_poll=False），避免重复网络请求
 """
 from __future__ import annotations
 
 import logging
-import time
 from typing import Any
+import time
 import asyncio
 
 from homeassistant.components.switch import SwitchEntity
@@ -16,6 +16,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
 from .const import DOMAIN
 
@@ -31,7 +32,7 @@ MODEL_MICMUL = ["micmul"]
 MODEL_SWITCH = MODEL_K1 + MODEL_K2 + MODEL_MINIK
 MODEL_POWER_STRIP = MODEL_MUL + MODEL_MICMUL
 
-UPDATE_DEBONCE = 0.3
+UPDATE_DEBONCE = 0.0
 
 
 async def async_setup_entry(
@@ -45,24 +46,19 @@ async def async_setup_entry(
     2. 首次加载时尝试更新设备以获取 MAC；计算“唯一ID基准”uid_switch_base（优先 MAC，回退入口标题/host），并持久化到 ConfigEntry.data。
     3. 各实体的 unique_id 全部基于 uid_switch_base 生成，防止设备短暂离线或属性变化导致 unique_id 改变，从而避免重复实体。
     """
-    from pykonkeio.manager import get_device
-
     data = hass.data[DOMAIN][entry.entry_id]
     host: str = data.get("host")
     model: str = (entry.data.get("model") or "").lower()
     name: str = entry.title or host
+    device = data.get("device")
+    coordinator = data.get("coordinator")
 
     # --- 仅在开关/排插型号时加载本平台，避免灯泡等型号创建开关实体 ---
     if model not in (MODEL_SWITCH + MODEL_POWER_STRIP):
         _LOGGER.debug("Skip switch platform for model=%s host=%s", model, host)
         return
-
-    device = get_device(host, model)
-    # 预拉取一次状态，尽量拿到 MAC；不可达则延迟加载由 HA 重试
-    try:
-        await device.update()
-    except Exception as err:  # noqa: BLE001
-        raise ConfigEntryNotReady(f"Konke switch device not reachable: {host}") from err
+    if device is None or coordinator is None:
+        raise ConfigEntryNotReady("Konke shared device/coordinator not ready")
 
     # 计算并持久化唯一ID基准（优先 MAC，否则回退入口标题/host）
     uid_base = getattr(device, "mac", None) or name
@@ -76,21 +72,22 @@ async def async_setup_entry(
     if hasattr(device, "socket_count"):
         powerstrip = KonkePowerStrip(device, name, new_data["uid_switch_base"])
         for i in range(device.socket_count):
-            entities.append(KonkePowerStripOutlet(powerstrip, name, i))
+            entities.append(KonkePowerStripOutlet(coordinator, powerstrip, name, i))
         for i in range(getattr(device, "usb_count", 0) or 0):
-            entities.append(KonkePowerStripUSB(powerstrip, name, i))
+            entities.append(KonkePowerStripUSB(coordinator, powerstrip, name, i))
     else:
-        entities.append(KonkeOutlet(name, device, new_data["uid_switch_base"], model))
+        entities.append(KonkeOutlet(coordinator, name, device, new_data["uid_switch_base"], model))
         if hasattr(device, "usb_status"):
-            entities.append(KonkeUsbSwitch(name, device, new_data["uid_switch_base"]))
+            entities.append(KonkeUsbSwitch(coordinator, name, device, new_data["uid_switch_base"]))
 
     async_add_entities(entities)
+    # 刷新统一由 DataUpdateCoordinator 接管，无需设备级或系统轮询
 
 
-class KonkeOutlet(SwitchEntity):
+class KonkeOutlet(CoordinatorEntity, SwitchEntity):
     """Konke 单口插座。"""
 
-    def __init__(self, name: str, device: Any, uid_base: str, model: str | None = None) -> None:
+    def __init__(self, coordinator, name: str, device: Any, uid_base: str, model: str | None = None) -> None:
         """初始化单口插座实体。
         参数：
         - name: 实体名称
@@ -100,21 +97,23 @@ class KonkeOutlet(SwitchEntity):
         说明：
         - 将 uid_base 固定存储，unique_id 直接使用它，确保稳定。
         """
+        super().__init__(coordinator)
         self._name = name
         self._device = device
         self._uid_base = uid_base
         self._model = model
         self._current_power_w: float | None = None
+        self._optimistic_state: bool | None = None
+        self._optimistic_until: float = 0.0
 
     @property
     def should_poll(self) -> bool:
-        """启用轮询。"""
-        return True
+        """禁用系统轮询，改用设备内部轮询。"""
+        return False
 
     @property
     def available(self) -> bool:
-        """是否可用。"""
-        return self._device.is_online
+        return bool(getattr(self._device, "is_online", False)) and bool(self.coordinator.last_update_success)
 
     @property
     def unique_id(self) -> str:
@@ -144,6 +143,14 @@ class KonkeOutlet(SwitchEntity):
     @property
     def is_on(self) -> bool:
         """是否开启。"""
+        if self._optimistic_state is not None and time.monotonic() < self._optimistic_until:
+            return self._optimistic_state
+        # 过期后清理乐观态
+        self._optimistic_state = None
+        data = self.coordinator.data or {}
+        val = data.get("status")
+        if isinstance(val, str):
+            return val == "open"
         return self._device.status == "open"
 
     @property
@@ -155,72 +162,55 @@ class KonkeOutlet(SwitchEntity):
         """打开插座。"""
         await self._device.turn_on()
         _LOGGER.debug("Turn on outlet %s", self.unique_id)
-        # 发送后校验：短暂等待，主动刷新并确认状态
-        from pykonkeio.error import DeviceOffline
-        await asyncio.sleep(0.2)
-        try:
-            await self._device.update(type="relay")
-        except DeviceOffline:
-            _LOGGER.warning("Verification skipped, device offline %s", self.entity_id)
-            return
-        if getattr(self._device, "status", None) != "open":
-            _LOGGER.warning(
-                "Turn on verification failed for %s: status=%s",
-                self.entity_id,
-                getattr(self._device, "status", None),
-            )
+        # 更新协调器快照，作为唯一真源
+        new_data = dict(self.coordinator.data or {})
+        new_data["status"] = "open"
+        self.coordinator.async_set_updated_data(new_data)
+        self._optimistic_state = True
+        self._optimistic_until = time.monotonic() + 2.0
+        self.async_write_ha_state()
+        await asyncio.sleep(0.15)
+        await self.coordinator.async_request_refresh()
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         """关闭插座。"""
         await self._device.turn_off()
         _LOGGER.debug("Turn off outlet %s", self.unique_id)
-        # 发送后校验：短暂等待，主动刷新并确认状态
-        from pykonkeio.error import DeviceOffline
-        await asyncio.sleep(0.2)
-        try:
-            await self._device.update(type="relay")
-        except DeviceOffline:
-            _LOGGER.warning("Verification skipped, device offline %s", self.entity_id)
-            return
-        if getattr(self._device, "status", None) == "open":
-            _LOGGER.warning(
-                "Turn off verification failed for %s: status=%s",
-                self.entity_id,
-                getattr(self._device, "status", None),
-            )
+        new_data = dict(self.coordinator.data or {})
+        new_data["status"] = "close"
+        self.coordinator.async_set_updated_data(new_data)
+        self._optimistic_state = False
+        self._optimistic_until = time.monotonic() + 2.0
+        self.async_write_ha_state()
+        await asyncio.sleep(0.15)
+        await self.coordinator.async_request_refresh()
 
     async def async_update(self) -> None:
-        """同步插座状态。"""
-        from pykonkeio.error import DeviceOffline
-
-        prev_available = self.available
-        try:
-            await self._device.update(type="relay")
-            if self._model and self._model in MODEL_K2:
-                self._current_power_w = await self._device.get_power()
-        except DeviceOffline:
-            if prev_available:
-                _LOGGER.warning("Device is offline %s", self.entity_id)
+        """由协调器统一刷新，无需实体主动更新。"""
+        return
 
 
-class KonkeUsbSwitch(SwitchEntity):
+class KonkeUsbSwitch(CoordinatorEntity, SwitchEntity):
     """Konke 单口插座的 USB 口控制。"""
 
-    def __init__(self, name: str, device: Any, uid_base: str) -> None:
+    def __init__(self, coordinator, name: str, device: Any, uid_base: str) -> None:
         """初始化 USB 控制实体。
         - uid_base: 唯一ID基准（来自 ConfigEntry.data 的持久化值）
         """
+        super().__init__(coordinator)
         self._name = name
         self._device = device
         self._uid_base = uid_base
+        self._optimistic_state: bool | None = None
+        self._optimistic_until: float = 0.0
 
     @property
     def should_poll(self) -> bool:
-        return True
+        return False
 
     @property
     def available(self) -> bool:
-        return self._device.is_online
+        return bool(getattr(self._device, "is_online", False)) and bool(self.coordinator.last_update_success)
 
     @property
     def unique_id(self) -> str:
@@ -243,53 +233,42 @@ class KonkeUsbSwitch(SwitchEntity):
 
     @property
     def is_on(self) -> bool:
+        if self._optimistic_state is not None and time.monotonic() < self._optimistic_until:
+            return self._optimistic_state
+        self._optimistic_state = None
+        data = self.coordinator.data or {}
+        val = data.get("usb_status")
+        if isinstance(val, str):
+            return val == "open"
         return self._device.usb_status == "open"
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         await self._device.turn_on_usb()
         _LOGGER.debug("Turn on usb %s", self.unique_id)
-        # 发送后校验：短暂等待，主动刷新并确认状态
-        from pykonkeio.error import DeviceOffline
-        await asyncio.sleep(0.2)
-        try:
-            await self._device.update(type="usb")
-        except DeviceOffline:
-            _LOGGER.warning("Verification skipped, device offline %s", self.entity_id)
-            return
-        if getattr(self._device, "usb_status", None) != "open":
-            _LOGGER.warning(
-                "USB turn on verification failed for %s: status=%s",
-                self.entity_id,
-                getattr(self._device, "usb_status", None),
-            )
+        new_data = dict(self.coordinator.data or {})
+        new_data["usb_status"] = "open"
+        self.coordinator.async_set_updated_data(new_data)
+        self._optimistic_state = True
+        self._optimistic_until = time.monotonic() + 2.0
+        self.async_write_ha_state()
+        await asyncio.sleep(0.15)
+        await self.coordinator.async_request_refresh()
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         await self._device.turn_off_usb()
         _LOGGER.debug("Turn off usb %s", self.unique_id)
-        # 发送后校验：短暂等待，主动刷新并确认状态
-        from pykonkeio.error import DeviceOffline
-        await asyncio.sleep(0.2)
-        try:
-            await self._device.update(type="usb")
-        except DeviceOffline:
-            _LOGGER.warning("Verification skipped, device offline %s", self.entity_id)
-            return
-        if getattr(self._device, "usb_status", None) == "open":
-            _LOGGER.warning(
-                "USB turn off verification failed for %s: status=%s",
-                self.entity_id,
-                getattr(self._device, "usb_status", None),
-            )
+        new_data = dict(self.coordinator.data or {})
+        new_data["usb_status"] = "close"
+        self.coordinator.async_set_updated_data(new_data)
+        self._optimistic_state = False
+        self._optimistic_until = time.monotonic() + 2.0
+        self.async_write_ha_state()
+        await asyncio.sleep(0.15)
+        await self.coordinator.async_request_refresh()
 
     async def async_update(self) -> None:
-        from pykonkeio.error import DeviceOffline
-
-        prev_available = self.available
-        try:
-            await self._device.update(type="usb")
-        except DeviceOffline:
-            if prev_available:
-                _LOGGER.warning("Device is offline %s", self.entity_id)
+        """由协调器统一刷新，无需实体主动更新。"""
+        return
 
 
 class KonkePowerStrip:
@@ -324,100 +303,39 @@ class KonkePowerStrip:
 
     async def async_turn_on(self, index: int) -> None:
         await self._device.turn_on(index)
-        # 发送后校验：短暂等待，主动刷新并确认该插口状态
-        from pykonkeio.error import DeviceOffline
-        await asyncio.sleep(0.2)
-        try:
-            await self._device.update()
-        except DeviceOffline:
-            _LOGGER.warning("Verification skipped, device offline %s", self.unique_id)
-            return
-        if not self.get_status(index):
-            _LOGGER.warning(
-                "Power strip turn on verification failed for %s outlet %s",
-                self.unique_id,
-                index + 1,
-            )
 
     async def async_turn_off(self, index: int) -> None:
         await self._device.turn_off(index)
-        # 发送后校验：短暂等待，主动刷新并确认该插口状态
-        from pykonkeio.error import DeviceOffline
-        await asyncio.sleep(0.2)
-        try:
-            await self._device.update()
-        except DeviceOffline:
-            _LOGGER.warning("Verification skipped, device offline %s", self.unique_id)
-            return
-        if self.get_status(index):
-            _LOGGER.warning(
-                "Power strip turn off verification failed for %s outlet %s",
-                self.unique_id,
-                index + 1,
-            )
 
     async def async_turn_on_usb(self, index: int) -> None:
         await self._device.turn_on_usb(index)
-        # 发送后校验：短暂等待，主动刷新并确认该 USB 状态
-        from pykonkeio.error import DeviceOffline
-        await asyncio.sleep(0.2)
-        try:
-            await self._device.update()
-        except DeviceOffline:
-            _LOGGER.warning("Verification skipped, device offline %s", self.unique_id)
-            return
-        if not self.get_usb_status(index):
-            _LOGGER.warning(
-                "Power strip USB turn on verification failed for %s usb %s",
-                self.unique_id,
-                index + 1,
-            )
 
     async def async_turn_off_usb(self, index: int) -> None:
         await self._device.turn_off_usb(index)
-        # 发送后校验：短暂等待，主动刷新并确认该 USB 状态
-        from pykonkeio.error import DeviceOffline
-        await asyncio.sleep(0.2)
-        try:
-            await self._device.update()
-        except DeviceOffline:
-            _LOGGER.warning("Verification skipped, device offline %s", self.unique_id)
-            return
-        if self.get_usb_status(index):
-            _LOGGER.warning(
-                "Power strip USB turn off verification failed for %s usb %s",
-                self.unique_id,
-                index + 1,
-            )
 
     async def async_update(self) -> None:
-        from pykonkeio.error import DeviceOffline
-
-        prev_available = self.available
-        if time.time() - self._last_update >= UPDATE_DEBONCE:
-            self._last_update = time.time()
-            try:
-                await self._device.update()
-            except DeviceOffline:
-                if prev_available:
-                    _LOGGER.warning("Device is offline %s", self.unique_id)
+        """聚合对象不主动刷新，实体通过协调器刷新。"""
+        return
 
 
-class KonkePowerStripOutlet(SwitchEntity):
+class KonkePowerStripOutlet(CoordinatorEntity, SwitchEntity):
     """Konke 电源排插中的单个插口。"""
 
-    def __init__(self, powerstrip: KonkePowerStrip, name: str, index: int) -> None:
+    def __init__(self, coordinator, powerstrip: KonkePowerStrip, name: str, index: int) -> None:
+        super().__init__(coordinator)
         self._powerstrip = powerstrip
         self._name = name
         self._index = index
+        self._optimistic_state: bool | None = None
+        self._optimistic_until: float = 0.0
 
     @property
     def should_poll(self) -> bool:
-        return True
+        return False
 
     @property
     def available(self) -> bool:
-        return self._powerstrip.available
+        return bool(self._powerstrip.available) and bool(self.coordinator.last_update_success)
 
     @property
     def unique_id(self) -> str:
@@ -440,34 +358,83 @@ class KonkePowerStripOutlet(SwitchEntity):
 
     @property
     def is_on(self) -> bool:
+        if self._optimistic_state is not None and time.monotonic() < self._optimistic_until:
+            return self._optimistic_state
+        self._optimistic_state = None
+        data = self.coordinator.data or {}
+        lst = data.get("status")
+        if isinstance(lst, list) and len(lst) > self._index:
+            return lst[self._index] == "open"
         return self._powerstrip.get_status(self._index)
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         await self._powerstrip.async_turn_on(self._index)
+        # 更新协调器快照中的列表
+        new_data = dict(self.coordinator.data or {})
+        statuses = list((new_data.get("status") or []))
+        if not statuses or len(statuses) <= self._index:
+            try:
+                statuses = list(self._powerstrip._device.status)
+            except Exception:
+                statuses = []
+            while len(statuses) <= self._index:
+                statuses.append("close")
+        statuses[self._index] = "open"
+        new_data["status"] = statuses
+        self.coordinator.async_set_updated_data(new_data)
+        self._optimistic_state = True
+        self._optimistic_until = time.monotonic() + 2.0
+        self.async_write_ha_state()
+        await asyncio.sleep(0.15)
+        await self.coordinator.async_request_refresh()
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         await self._powerstrip.async_turn_off(self._index)
+        new_data = dict(self.coordinator.data or {})
+        statuses = list((new_data.get("status") or []))
+        if not statuses or len(statuses) <= self._index:
+            try:
+                statuses = list(self._powerstrip._device.status)
+            except Exception:
+                statuses = []
+            while len(statuses) <= self._index:
+                statuses.append("close")
+        statuses[self._index] = "close"
+        new_data["status"] = statuses
+        self.coordinator.async_set_updated_data(new_data)
+        self._optimistic_state = False
+        self._optimistic_until = time.monotonic() + 2.0
+        self.async_write_ha_state()
+        await asyncio.sleep(0.15)
+        await self.coordinator.async_request_refresh()
 
     async def async_update(self) -> None:
-        await self._powerstrip.async_update()
+        """由协调器统一刷新，无需实体主动更新。"""
+        return
 
 
-class KonkePowerStripUSB(SwitchEntity):
+class KonkePowerStripUSB(CoordinatorEntity, SwitchEntity):
     """Konke 电源排插中的单个 USB 口。"""
 
     # 保持实现不变，unique_id 依赖聚合对象的 uid_base，从而保持稳定
-    def __init__(self, powerstrip: KonkePowerStrip, name: str, index: int) -> None:
+    def __init__(self, coordinator, powerstrip: KonkePowerStrip, name: str, index: int) -> None:
+        super().__init__(coordinator)
         self._powerstrip = powerstrip
         self._name = name
         self._index = index
+        self._optimistic_state: bool | None = None
+        self._optimistic_until: float = 0.0
 
     @property
     def should_poll(self) -> bool:
-        return True
+        return False
+
+
+    # 其余实体方法保持不变，刷新请求交由协调器
 
     @property
     def available(self) -> bool:
-        return self._powerstrip.available
+        return bool(self._powerstrip.available) and bool(self.coordinator.last_update_success)
 
     @property
     def unique_id(self) -> str:
@@ -490,13 +457,55 @@ class KonkePowerStripUSB(SwitchEntity):
 
     @property
     def is_on(self) -> bool:
+        if self._optimistic_state is not None and time.monotonic() < self._optimistic_until:
+            return self._optimistic_state
+        self._optimistic_state = None
+        data = self.coordinator.data or {}
+        lst = data.get("usb_status")
+        if isinstance(lst, list) and len(lst) > self._index:
+            return lst[self._index] == "open"
         return self._powerstrip.get_usb_status(self._index)
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         await self._powerstrip.async_turn_on_usb(self._index)
+        new_data = dict(self.coordinator.data or {})
+        statuses = list((new_data.get("usb_status") or []))
+        if not statuses or len(statuses) <= self._index:
+            try:
+                statuses = list(self._powerstrip._device.usb_status)
+            except Exception:
+                statuses = []
+            while len(statuses) <= self._index:
+                statuses.append("close")
+        statuses[self._index] = "open"
+        new_data["usb_status"] = statuses
+        self.coordinator.async_set_updated_data(new_data)
+        self._optimistic_state = True
+        self._optimistic_until = time.monotonic() + 2.0
+        self.async_write_ha_state()
+        await asyncio.sleep(0.15)
+        await self.coordinator.async_request_refresh()
 
     async def async_turn_off(self, **kwargs: Any) -> None:
         await self._powerstrip.async_turn_off_usb(self._index)
+        new_data = dict(self.coordinator.data or {})
+        statuses = list((new_data.get("usb_status") or []))
+        if not statuses or len(statuses) <= self._index:
+            try:
+                statuses = list(self._powerstrip._device.usb_status)
+            except Exception:
+                statuses = []
+            while len(statuses) <= self._index:
+                statuses.append("close")
+        statuses[self._index] = "close"
+        new_data["usb_status"] = statuses
+        self.coordinator.async_set_updated_data(new_data)
+        self._optimistic_state = False
+        self._optimistic_until = time.monotonic() + 2.0
+        self.async_write_ha_state()
+        await asyncio.sleep(0.15)
+        await self.coordinator.async_request_refresh()
 
     async def async_update(self) -> None:
-        await self._powerstrip.async_update()
+        """由协调器统一刷新，无需实体主动更新。"""
+        return
