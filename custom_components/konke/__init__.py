@@ -10,6 +10,7 @@ from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 
 from .const import DOMAIN
+from .coordinator import KonkeCoordinator
 
 # 声明本集成涉及的平台
 PLATFORMS: list[str] = ["light", "switch", "remote"]
@@ -37,11 +38,26 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     """
     hass.data.setdefault(DOMAIN, {})
     # 保存运行时数据供平台使用
+    host = entry.data.get("host")
+    model = (entry.data.get("model") or "").lower()
+    # 优先使用 options 中的 scan_interval，其次回退到 data，最后使用默认值
+    from .const import DEFAULT_SCAN_INTERVAL
+    scan_interval = int(entry.options.get("scan_interval", entry.data.get("scan_interval", DEFAULT_SCAN_INTERVAL)))
+
+    # 统一创建设备对象
+    from pykonkeio.manager import get_device
+    device = get_device(host, model)
+
+    # 创建协调器并进行首次刷新
+    coordinator = KonkeCoordinator(hass, device, name=entry.title or host, update_interval_seconds=scan_interval)
+    await coordinator.async_config_entry_first_refresh()
+
     hass.data[DOMAIN][entry.entry_id] = {
-        "host": entry.data.get("host"),
-        # 如果你有 API 客户端或 DataUpdateCoordinator，可在此初始化并保存
-        # "api": api_client,
-        # "coordinator": coordinator,
+        "host": host,
+        "model": model,
+        "scan_interval": scan_interval,
+        "device": device,
+        "coordinator": coordinator,
     }
 
     # 自动重载方式（当 options 变更时触发）：与 OptionsFlowWithReload 二选一即可
