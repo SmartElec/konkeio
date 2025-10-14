@@ -11,49 +11,55 @@ from __future__ import annotations
 
 from datetime import timedelta
 from typing import Any
+from copy import deepcopy
+import logging
 
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
 
+
+_LOGGER = logging.getLogger(__name__)
 
 class KonkeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     """Konke 集成的数据协调器。
-    说明：
-    - 使用 Home Assistant 提供的 DataUpdateCoordinator 简化定时刷新逻辑。
-    - 统一将设备数据缓存到 coordinator.data，平台实体从中取值。
+    - 接管统一轮询，避免多实体重复请求。
+    - 将设备对象作为数据源，每次刷新后返回简要状态。
     """
 
-    def __init__(self, hass: HomeAssistant, name: str, update_interval_seconds: int) -> None:
+    def __init__(self, hass: HomeAssistant, device: Any, name: str, update_interval_seconds: int) -> None:
         """初始化协调器。
         参数：
         - hass: Home Assistant 核心对象
-        - name: 协调器名称（用于日志等）
+        - device: pykonkeio 设备对象（共享给各平台实体）
+        - name: 协调器名称
         - update_interval_seconds: 刷新间隔（秒）
         """
+        self._device = device
         super().__init__(
             hass=hass,
-            logger=hass.logger,
+            logger=_LOGGER,
             name=name,
             update_interval=timedelta(seconds=update_interval_seconds),
         )
 
     async def _async_update_data(self) -> dict[str, Any]:
-        """执行一次数据刷新。
-        返回：
-        - 设备状态数据的字典（可自定义结构）
-        实现逻辑：
-        1. 调用设备 API/SDK 拉取最新状态。
-        2. 对数据做必要的转换或清洗。
-        """
-        # TODO: 在此编写实际的设备访问逻辑，例如：
-        # data = await self._api_client.fetch_status()
-        # return data
-
-        # 这里返回示例数据，以便实体使用
-        return {
-            "online": True,
-            "metrics": {
-                "power": 0.0,
-                "brightness": 128,
-            },
-        }
+        """执行一次数据刷新并返回简要状态。"""
+        # 统一刷新设备状态（内部会刷新各子能力：light/switch/remote）
+        try:
+            await self._device.update()
+            data: dict[str, Any] = {
+                "online": getattr(self._device, "is_online", True),
+                "mac": getattr(self._device, "mac", None),
+            }
+            # 捕获常见状态字段，作为实体读取的唯一真源
+            for attr in ("status", "usb_status", "light_status", "brightness", "ct", "color"):
+                if hasattr(self._device, attr):
+                    val = getattr(self._device, attr)
+                    # 列表/元组做浅拷贝，避免后续被设备对象突变影响
+                    if isinstance(val, (list, tuple)):
+                        data[attr] = list(val)
+                    else:
+                        data[attr] = val
+            return data
+        except Exception as exc:
+            raise UpdateFailed(f"Konke device update failed: {exc}") from exc
