@@ -3,7 +3,6 @@
 - 在 UI 配置完成后，按平台（light/switch/remote）加载实体
 - 在集成卸载时，卸载各平台并清理数据
 - 响应配置项变更（Options Flow），进行自动重载或自定义处理
-
 """
 from __future__ import annotations
 
@@ -37,10 +36,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     3. 如需监听 options 变更，可注册监听器实现自动重载或定制处理。
     """
     hass.data.setdefault(DOMAIN, {})
-    # 示例：将 entry.data 中的数据保存以供平台文件读取
+    # 保存运行时数据供平台使用
     hass.data[DOMAIN][entry.entry_id] = {
         "host": entry.data.get("host"),
-        "token": entry.data.get("token"),
         # 如果你有 API 客户端或 DataUpdateCoordinator，可在此初始化并保存
         # "api": api_client,
         # "coordinator": coordinator,
