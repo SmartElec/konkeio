@@ -9,7 +9,7 @@
 DOMAIN = "konke"
 
 # 示例：默认的状态刷新间隔（秒），如使用 DataUpdateCoordinator 可用到
-DEFAULT_SCAN_INTERVAL = 30
+DEFAULT_SCAN_INTERVAL = 10
 
 # 配置字段常量（用于 Config Flow）
 CONF_HOST = "host"

@@ -26,6 +26,9 @@ from homeassistant.exceptions import HomeAssistantError
 from .const import DOMAIN, CONF_HOST, DEFAULT_SCAN_INTERVAL
 from pykonkeio.manager import get_device
 from pykonkeio.error import DeviceOffline
+from pykonkeio.utils import logger
+
+from .konke_searcher import AsyncKonkeSearcher
 
 # 统一支持的设备型号（平台汇总，全部小写）
 SUPPORTED_MODELS: list[str] = [
@@ -297,6 +300,8 @@ class KonkeConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     VERSION = 1
     MINOR_VERSION = 0
+    
+    _logger = logger()
 
     async def async_step_user(self, user_input: dict[str, Any] | None = None) -> FlowResult:
         """首次步骤：提供“手动添加”或“自动发现”的菜单。"""
@@ -345,15 +350,45 @@ class KonkeConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
             return self.async_create_entry(title=name, data=data)
 
         return self.async_show_form(step_id="manual", data_schema=MANUAL_SCHEMA, errors={})
+        
+    async def _search_devices(self) -> list:
+        """搜索设备并返回IP列表"""
+        try:
+            # 初始化搜索器
+            searcher = AsyncKonkeSearcher()
+            
+            # 定义要搜索的网段（根据你的网络环境调整）
+            subnets = [
+                '255.255.255.255',  # 全局广播
+                '192.168.1.255',    # 常见网段1
+                '192.168.3.255',    # 常见网段2
+                '10.0.0.255'        # 常见网段3
+            ]
+            
+            # 执行搜索，设置合理的超时和重试次数
+            hosts = await searcher.search(
+                ips=subnets,
+                retry=2,        # 重试3次
+                timeout=2      # 总超时10秒
+            )
+            
+            return hosts
+            
+        except Exception as e:
+            # 记录错误日志
+            self._logger.error(f"设备搜索失败: {str(e)}")
+            return []
+
 
     async def async_step_discover(self, user_input: dict[str, Any] | None = None) -> FlowResult:
         """自动发现：无需输入，自动根据本机网段扫描并识别设备型号。"""
         # 自动猜测子网 CIDR
-        subnet_cidr = _guess_subnet_cidr()
-        network = ipaddress.ip_network(subnet_cidr, strict=False)
+        #subnet_cidr = _guess_subnet_cidr()
+        #network = ipaddress.ip_network(subnet_cidr, strict=False)
 
         # 扫描实现：针对每个 IP 逐个尝试各型号，首个成功即判定发现
-        hosts = [str(ip) for ip in network.hosts()]
+        # hosts = [str(ip) for ip in network.hosts()]
+        hosts = await self._search_devices()
         # 限制最大扫描数量以避免过慢
         max_hosts = 1024
         if len(hosts) > max_hosts:
@@ -496,7 +531,6 @@ class KonkeConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
         - 新版本 OptionsFlow 已内置 self.config_entry 属性，直接使用即可。
         """
         return KonkeOptionsFlowWithReload()
-
 
 class KonkeOptionsFlowWithReload(config_entries.OptionsFlowWithReload):
     """Konke 集成的 Options Flow（变更后自动重载）。
