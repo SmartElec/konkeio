@@ -1,7 +1,7 @@
 {
   "domain": "konke",
   "name": "控客小K",
-  "version": "2025.10.14",
+  "version": "2026.11.26",
   "documentation": "https://github.com/parkonha/konke",
   "dependencies": [],
   "codeowners": ["@parkonha"],

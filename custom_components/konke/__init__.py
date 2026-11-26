@@ -55,9 +55,27 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     from pykonkeio.manager import get_device
     device = get_device(host, model)
 
-    # 创建协调器并进行首次刷新
+    # 创建协调器
     coordinator = KonkeCoordinator(hass, device, name=entry.title or host, update_interval_seconds=scan_interval)
-    await coordinator.async_config_entry_first_refresh()
+
+    # ------------------------------------------------------------------
+    # 首轮刷新放到后台，**不要** await。
+    #
+    # 原实现用 async_config_entry_first_refresh()：它会阻塞条目加载直到拿到数据，
+    # 失败还抛 ConfigEntryNotReady 让 HA 反复重试。只要有插座离线，HA 启动就会卡在
+    # 这个条目上，前端一直显示「正在启动 Home Assistant。部分功能暂不可用」。
+    # 耗时量级：K2 一轮 update() 要连查 relay/usb/light 三个通道，UDP 超时 1s×3 次，
+    # 离线设备约 9 秒；后续加固还加了一次心跳复核（约 2 秒）。多台设备离线时串行叠加。
+    #
+    # 改为后台任务：实体立即建立（此时 available=False，显示为不可用），
+    # 协调器按 scan_interval 自行重试，设备上线后自动恢复，不拖累 HA 启动。
+    # 注意用 entry.async_create_background_task：它绑定条目，卸载/停止时会被取消。
+    # ------------------------------------------------------------------
+    entry.async_create_background_task(
+        hass,
+        coordinator.async_refresh(),
+        f"konke initial refresh {host}",
+    )
 
     hass.data[DOMAIN][entry.entry_id] = {
         "host": host,
