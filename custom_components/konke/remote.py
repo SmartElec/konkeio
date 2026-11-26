@@ -52,10 +52,16 @@ async def async_setup_entry(
     new_data = dict(entry.data)
     changed = False
 
-    if getattr(device, "is_support_ir", False) and "uid_remote_ir" not in new_data:
+    # 能力判定：已持久化过 uid 就代表该设备确实支持对应能力。
+    # 原因：pykonkeio 的 K2.turn_off_usb() 会把 ir_module/rf_module 误置为 False，
+    # 若只信实时标记，关过一次 USB 口后重载集成，遥控实体就会凭空消失。
+    support_ir = bool(getattr(device, "is_support_ir", False)) or "uid_remote_ir" in new_data
+    support_rf = bool(getattr(device, "is_support_rf", False)) or "uid_remote_rf" in new_data
+
+    if support_ir and "uid_remote_ir" not in new_data:
         new_data["uid_remote_ir"] = f"{base_id}:IR"
         changed = True
-    if getattr(device, "is_support_rf", False) and "uid_remote_rf" not in new_data:
+    if support_rf and "uid_remote_rf" not in new_data:
         new_data["uid_remote_rf"] = f"{base_id}:RF"
         changed = True
 
@@ -64,10 +70,10 @@ async def async_setup_entry(
         hass.config_entries.async_update_entry(entry, data=new_data, options=entry.options)
 
     entities: list[RemoteEntity] = []
-    if getattr(device, "is_support_ir", False):
+    if support_ir:
         uid_ir = new_data.get("uid_remote_ir") or f"{base_id}:IR"
         entities.append(KonkeRemote(coordinator, device, f"{name} IR", TYPE_IR, uid_ir))
-    if getattr(device, "is_support_rf", False):
+    if support_rf:
         uid_rf = new_data.get("uid_remote_rf") or f"{base_id}:RF"
         entities.append(KonkeRemote(coordinator, device, f"{name} RF", TYPE_RF, uid_rf))
 
@@ -98,6 +104,8 @@ class KonkeRemote(CoordinatorEntity, RemoteEntity):
         - uid: 持久化唯一ID（如 "AA:BB:CC:DD:EE:FF:IR" 或 "192.168.1.50:RF"），由 async_setup_entry 决定
         行为说明：
         - 将唯一ID固定到 _uid，避免后续因设备属性刷新/MAC 获取变化导致唯一ID改变。
+        - 将能力标记固定到 _supported：不随 device.is_support_ir/rf 的瞬时变化而改变，
+          否则关一次 USB 口就会让遥控实体变“不可用”。
         """
         super().__init__(coordinator)
         self._name = name
@@ -105,6 +113,7 @@ class KonkeRemote(CoordinatorEntity, RemoteEntity):
         self._type = remote_type
         self._uid = uid
         self._state = False
+        self._supported = True
 
     # -------------------- 标识与可用性 --------------------
     @property
@@ -144,19 +153,12 @@ class KonkeRemote(CoordinatorEntity, RemoteEntity):
 
     @property
     def available(self) -> bool:
-        online = False
-        data = self.coordinator.data or {}
-        if isinstance(data.get("online"), bool):
-            online = data["online"]
-        else:
-            online = getattr(self._device, "is_online", False)
-        if not (online and self.coordinator.last_update_success):
-            return False
-        if self._type == TYPE_IR:
-            return getattr(self._device, "is_support_ir", False)
-        if self._type == TYPE_RF:
-            return getattr(self._device, "is_support_rf", False)
-        return False
+        """可用性 = 协调器健康度 + 创建时确定的设备能力。
+        注意：不再实时读 device.is_support_ir / is_support_rf —— pykonkeio 的
+        K2.turn_off_usb() 会把这两个标记清零，导致关掉 USB 口后遥控实体立刻
+        变成“不可用”，直到下一次重连才恢复。
+        """
+        return self.coordinator.available and self._supported
 
     @property
     def is_on(self) -> bool:
@@ -188,8 +190,12 @@ class KonkeRemote(CoordinatorEntity, RemoteEntity):
         delay_raw = kwargs.get("delay_secs", 0.4)
         delay = float(delay_raw or 0.4)
 
-        # 设备离线则直接跳过，避免误判
-        if not getattr(self._device, "is_online", False):
+        # 设备离线则直接跳过，避免误判（以协调器为准，兼容短暂丢包的容忍期）
+        data = self.coordinator.data or {}
+        online = data.get("online")
+        if not isinstance(online, bool):
+            online = bool(getattr(self._device, "is_online", False))
+        if not online:
             _LOGGER.warning("Device offline, skip sending command for %s", self.entity_id)
             return
 
@@ -268,8 +274,24 @@ class KonkeRemote(CoordinatorEntity, RemoteEntity):
         except Exception:  # noqa: BLE001
             return None
 
+    async def _ensure_capability(self) -> None:
+        """修复能力标记被误清零的问题。
+
+        pykonkeio 的 K2.turn_off_usb() 里会把 ir_module / rf_module 置为 False，
+        而 ir_emit()/rf_emit() 内部又以 is_support_ir/rf 作为开关 —— 也就是说
+        关掉 USB 口之后，遥控就成了“静默失效”（不报错、也不发码）。
+        fetch_info() 会从库内缓存重新推导这两个标记，代价极低，这里在发射/学习前兜底。
+        """
+        attr = "is_support_ir" if self._type == TYPE_IR else "is_support_rf"
+        if self._supported and not getattr(self._device, attr, False):
+            try:
+                await self._device.fetch_info()
+            except Exception:  # noqa: BLE001 - 兜底失败不阻断主流程
+                pass
+
     async def _emit(self, slot: int) -> bool:
         """根据实体类型发射一次命令。"""
+        await self._ensure_capability()
         if self._type == TYPE_IR:
             return await self._device.ir_emit(slot)
         if self._type == TYPE_RF:
@@ -278,6 +300,7 @@ class KonkeRemote(CoordinatorEntity, RemoteEntity):
 
     async def _learn(self, slot: int, timeout: int) -> bool:
         """根据实体类型学习一次命令。"""
+        await self._ensure_capability()
         if self._type == TYPE_IR:
             return await self._device.ir_learn(slot, timeout=timeout)
         if self._type == TYPE_RF:
