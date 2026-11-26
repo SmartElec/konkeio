@@ -9,7 +9,7 @@ from __future__ import annotations
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
 
-from .const import DOMAIN
+from .const import DEFAULT_SCAN_INTERVAL, DOMAIN, MIN_SCAN_INTERVAL
 from .coordinator import KonkeCoordinator
 
 # 声明本集成涉及的平台
@@ -41,8 +41,15 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     host = entry.data.get("host")
     model = (entry.data.get("model") or "").lower()
     # 优先使用 options 中的 scan_interval，其次回退到 data，最后使用默认值
-    from .const import DEFAULT_SCAN_INTERVAL
-    scan_interval = int(entry.options.get("scan_interval", entry.data.get("scan_interval", DEFAULT_SCAN_INTERVAL)))
+    # 同时做下限保护：历史条目里可能存着 10 秒甚至更小的间隔，
+    # 而 K2 一轮 update() 最坏要 9 秒左右，间隔过小会造成请求追尾、丢包和状态抖动。
+    raw_interval = entry.options.get("scan_interval", entry.data.get("scan_interval", DEFAULT_SCAN_INTERVAL))
+    try:
+        scan_interval = int(raw_interval)
+    except (TypeError, ValueError):
+        scan_interval = DEFAULT_SCAN_INTERVAL
+    if scan_interval < MIN_SCAN_INTERVAL:
+        scan_interval = MIN_SCAN_INTERVAL
 
     # 统一创建设备对象
     from pykonkeio.manager import get_device

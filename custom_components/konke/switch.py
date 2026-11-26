@@ -113,7 +113,8 @@ class KonkeOutlet(CoordinatorEntity, SwitchEntity):
 
     @property
     def available(self) -> bool:
-        return bool(getattr(self._device, "is_online", False)) and bool(self.coordinator.last_update_success)
+        """可用性统一由协调器判定（含失败容忍，避免单次丢包就闪成不可用）。"""
+        return self.coordinator.available
 
     @property
     def unique_id(self) -> str:
@@ -167,9 +168,9 @@ class KonkeOutlet(CoordinatorEntity, SwitchEntity):
         new_data["status"] = "open"
         self.coordinator.async_set_updated_data(new_data)
         self._optimistic_state = True
-        self._optimistic_until = time.monotonic() + 2.0
+        self._optimistic_until = time.monotonic() + 4.0
         self.async_write_ha_state()
-        await asyncio.sleep(0.15)
+        await asyncio.sleep(1.0)  # 等设备端真正生效后再刷新，否则会读到旧值造成状态回跳
         await self.coordinator.async_request_refresh()
 
     async def async_turn_off(self, **kwargs: Any) -> None:
@@ -180,9 +181,9 @@ class KonkeOutlet(CoordinatorEntity, SwitchEntity):
         new_data["status"] = "close"
         self.coordinator.async_set_updated_data(new_data)
         self._optimistic_state = False
-        self._optimistic_until = time.monotonic() + 2.0
+        self._optimistic_until = time.monotonic() + 4.0
         self.async_write_ha_state()
-        await asyncio.sleep(0.15)
+        await asyncio.sleep(1.0)  # 等设备端真正生效后再刷新，否则会读到旧值造成状态回跳
         await self.coordinator.async_request_refresh()
 
     async def async_update(self) -> None:
@@ -210,7 +211,8 @@ class KonkeUsbSwitch(CoordinatorEntity, SwitchEntity):
 
     @property
     def available(self) -> bool:
-        return bool(getattr(self._device, "is_online", False)) and bool(self.coordinator.last_update_success)
+        """可用性统一由协调器判定（含失败容忍，避免单次丢包就闪成不可用）。"""
+        return self.coordinator.available
 
     @property
     def unique_id(self) -> str:
@@ -249,9 +251,9 @@ class KonkeUsbSwitch(CoordinatorEntity, SwitchEntity):
         new_data["usb_status"] = "open"
         self.coordinator.async_set_updated_data(new_data)
         self._optimistic_state = True
-        self._optimistic_until = time.monotonic() + 2.0
+        self._optimistic_until = time.monotonic() + 4.0
         self.async_write_ha_state()
-        await asyncio.sleep(0.15)
+        await asyncio.sleep(1.0)  # 等设备端真正生效后再刷新，否则会读到旧值造成状态回跳
         await self.coordinator.async_request_refresh()
 
     async def async_turn_off(self, **kwargs: Any) -> None:
@@ -261,9 +263,9 @@ class KonkeUsbSwitch(CoordinatorEntity, SwitchEntity):
         new_data["usb_status"] = "close"
         self.coordinator.async_set_updated_data(new_data)
         self._optimistic_state = False
-        self._optimistic_until = time.monotonic() + 2.0
+        self._optimistic_until = time.monotonic() + 4.0
         self.async_write_ha_state()
-        await asyncio.sleep(0.15)
+        await asyncio.sleep(1.0)  # 等设备端真正生效后再刷新，否则会读到旧值造成状态回跳
         await self.coordinator.async_request_refresh()
 
     async def async_update(self) -> None:
@@ -335,7 +337,8 @@ class KonkePowerStripOutlet(CoordinatorEntity, SwitchEntity):
 
     @property
     def available(self) -> bool:
-        return bool(self._powerstrip.available) and bool(self.coordinator.last_update_success)
+        """可用性统一由协调器判定（含失败容忍）。"""
+        return self.coordinator.available
 
     @property
     def unique_id(self) -> str:
@@ -383,9 +386,9 @@ class KonkePowerStripOutlet(CoordinatorEntity, SwitchEntity):
         new_data["status"] = statuses
         self.coordinator.async_set_updated_data(new_data)
         self._optimistic_state = True
-        self._optimistic_until = time.monotonic() + 2.0
+        self._optimistic_until = time.monotonic() + 4.0
         self.async_write_ha_state()
-        await asyncio.sleep(0.15)
+        await asyncio.sleep(1.0)  # 等设备端真正生效后再刷新，否则会读到旧值造成状态回跳
         await self.coordinator.async_request_refresh()
 
     async def async_turn_off(self, **kwargs: Any) -> None:
@@ -403,9 +406,9 @@ class KonkePowerStripOutlet(CoordinatorEntity, SwitchEntity):
         new_data["status"] = statuses
         self.coordinator.async_set_updated_data(new_data)
         self._optimistic_state = False
-        self._optimistic_until = time.monotonic() + 2.0
+        self._optimistic_until = time.monotonic() + 4.0
         self.async_write_ha_state()
-        await asyncio.sleep(0.15)
+        await asyncio.sleep(1.0)  # 等设备端真正生效后再刷新，否则会读到旧值造成状态回跳
         await self.coordinator.async_request_refresh()
 
     async def async_update(self) -> None:
@@ -434,7 +437,8 @@ class KonkePowerStripUSB(CoordinatorEntity, SwitchEntity):
 
     @property
     def available(self) -> bool:
-        return bool(self._powerstrip.available) and bool(self.coordinator.last_update_success)
+        """可用性统一由协调器判定（含失败容忍）。"""
+        return self.coordinator.available
 
     @property
     def unique_id(self) -> str:
@@ -481,9 +485,9 @@ class KonkePowerStripUSB(CoordinatorEntity, SwitchEntity):
         new_data["usb_status"] = statuses
         self.coordinator.async_set_updated_data(new_data)
         self._optimistic_state = True
-        self._optimistic_until = time.monotonic() + 2.0
+        self._optimistic_until = time.monotonic() + 4.0
         self.async_write_ha_state()
-        await asyncio.sleep(0.15)
+        await asyncio.sleep(1.0)  # 等设备端真正生效后再刷新，否则会读到旧值造成状态回跳
         await self.coordinator.async_request_refresh()
 
     async def async_turn_off(self, **kwargs: Any) -> None:
@@ -501,9 +505,9 @@ class KonkePowerStripUSB(CoordinatorEntity, SwitchEntity):
         new_data["usb_status"] = statuses
         self.coordinator.async_set_updated_data(new_data)
         self._optimistic_state = False
-        self._optimistic_until = time.monotonic() + 2.0
+        self._optimistic_until = time.monotonic() + 4.0
         self.async_write_ha_state()
-        await asyncio.sleep(0.15)
+        await asyncio.sleep(1.0)  # 等设备端真正生效后再刷新，否则会读到旧值造成状态回跳
         await self.coordinator.async_request_refresh()
 
     async def async_update(self) -> None:

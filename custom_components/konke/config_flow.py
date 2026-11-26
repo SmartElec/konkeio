@@ -23,7 +23,7 @@ from homeassistant.core import callback
 from homeassistant.data_entry_flow import FlowResult
 from homeassistant.exceptions import HomeAssistantError
 
-from .const import DOMAIN, CONF_HOST, DEFAULT_SCAN_INTERVAL
+from .const import DOMAIN, CONF_HOST, DEFAULT_SCAN_INTERVAL, MIN_SCAN_INTERVAL
 from pykonkeio.manager import get_device
 from pykonkeio.error import DeviceOffline
 from pykonkeio.utils import logger
@@ -284,9 +284,13 @@ def _guess_subnet_cidr() -> str:
     return "192.168.1.0/24"
 
 # Options Flow 的输入表单（示例：可扩展更多可调项）
+# 说明：scan_interval 设下限，避免间隔小于一轮 update() 的最坏耗时（K2 约 9 秒），
+# 造成请求追尾、丢包，进而表现为实体频繁“不可用”和状态抖动。
 OPTIONS_SCHEMA = vol.Schema(
     {
-        vol.Optional("scan_interval", default=DEFAULT_SCAN_INTERVAL): int,
+        vol.Optional("scan_interval", default=DEFAULT_SCAN_INTERVAL): vol.All(
+            vol.Coerce(int), vol.Range(min=MIN_SCAN_INTERVAL, max=600)
+        ),
     }
 )
 
