@@ -5,6 +5,8 @@
 - 与 manifest.json 中的 "domain" 保持一致。
 """
 
+from typing import Any
+
 # 集成域名（需与 manifest.json 的 "domain" 保持一致）
 DOMAIN = "konke"
 
@@ -25,3 +27,17 @@ MAX_CONSECUTIVE_FAILURES = 3
 
 # 配置字段常量（用于 Config Flow）
 CONF_HOST = "host"
+
+
+def get_device_ip(device: Any, data: dict[str, Any] | None = None) -> str | None:
+    """返回设备当前 IP。
+
+    优先使用协调器快照里的 ip（每次刷新同步设备对象），
+    快照还没有数据时回退读取底层设备对象自身的 ip 属性。
+    """
+    if isinstance(data, dict):
+        ip = data.get("ip")
+        if ip:
+            return str(ip)
+    ip = getattr(device, "ip", None)
+    return str(ip) if ip else None

@@ -139,6 +139,8 @@ class KonkeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         """
         data: dict[str, Any] = {
             "mac": getattr(self._device, "mac", None),
+            # 设备当前 IP（配置项变更/重新配网后可能变化，随刷新同步）
+            "ip": getattr(self._device, "ip", None),
             "degraded": False,
         }
         for attr in _SNAPSHOT_ATTRS:

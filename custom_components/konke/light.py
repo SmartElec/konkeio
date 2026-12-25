@@ -28,7 +28,7 @@ from homeassistant.helpers.entity import DeviceInfo
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN
+from .const import DOMAIN, get_device_ip
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -146,6 +146,11 @@ class KonkeLight(CoordinatorEntity, LightEntity):
     def available(self) -> bool:
         """可用性统一由协调器判定（含失败容忍，避免单次丢包就闪成不可用）。"""
         return self.coordinator.available
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """附加属性：暴露设备当前 IP，方便在实体属性里直接查看。"""
+        return {"ip": get_device_ip(self._device, self.coordinator.data)}
 
     @property
     def unique_id(self) -> str:

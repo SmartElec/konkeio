@@ -17,7 +17,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN
+from .const import DOMAIN, get_device_ip
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -159,6 +159,11 @@ class KonkeRemote(CoordinatorEntity, RemoteEntity):
         变成“不可用”，直到下一次重连才恢复。
         """
         return self.coordinator.available and self._supported
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """附加属性：暴露设备当前 IP，方便在实体属性里直接查看。"""
+        return {"ip": get_device_ip(self._device, self.coordinator.data)}
 
     @property
     def is_on(self) -> bool:

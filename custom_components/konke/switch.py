@@ -18,7 +18,7 @@ from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.exceptions import ConfigEntryNotReady
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 
-from .const import DOMAIN
+from .const import DOMAIN, get_device_ip
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -117,6 +117,11 @@ class KonkeOutlet(CoordinatorEntity, SwitchEntity):
         return self.coordinator.available
 
     @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """附加属性：暴露设备当前 IP，方便在实体属性里直接查看。"""
+        return {"ip": get_device_ip(self._device, self.coordinator.data)}
+
+    @property
     def unique_id(self) -> str:
         """唯一 ID（固定为持久化的 uid_base）。"""
         return self._uid_base
@@ -213,6 +218,11 @@ class KonkeUsbSwitch(CoordinatorEntity, SwitchEntity):
     def available(self) -> bool:
         """可用性统一由协调器判定（含失败容忍，避免单次丢包就闪成不可用）。"""
         return self.coordinator.available
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """附加属性：暴露设备当前 IP，方便在实体属性里直接查看。"""
+        return {"ip": get_device_ip(self._device, self.coordinator.data)}
 
     @property
     def unique_id(self) -> str:
@@ -341,6 +351,11 @@ class KonkePowerStripOutlet(CoordinatorEntity, SwitchEntity):
         return self.coordinator.available
 
     @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """附加属性：暴露设备当前 IP，方便在实体属性里直接查看。"""
+        return {"ip": get_device_ip(self._powerstrip._device, self.coordinator.data)}
+
+    @property
     def unique_id(self) -> str:
         return f"{self._powerstrip.unique_id}:{self._index + 1}"
 
@@ -439,6 +454,11 @@ class KonkePowerStripUSB(CoordinatorEntity, SwitchEntity):
     def available(self) -> bool:
         """可用性统一由协调器判定（含失败容忍）。"""
         return self.coordinator.available
+
+    @property
+    def extra_state_attributes(self) -> dict[str, Any]:
+        """附加属性：暴露设备当前 IP，方便在实体属性里直接查看。"""
+        return {"ip": get_device_ip(self._powerstrip._device, self.coordinator.data)}
 
     @property
     def unique_id(self) -> str:
