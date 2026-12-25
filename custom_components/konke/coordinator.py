@@ -16,8 +16,11 @@
      典型触发是型号选错（如实为 MiniK 却选了 K2，usb/light 通道不存在）。
 
 因此这里做五件事：
-  1. 失败容忍（滞回）：连续失败达到 MAX_CONSECUTIVE_FAILURES 次才向 HA 抛
-     UpdateFailed，此前沿用设备当前快照继续上报，UI 不会闪烁。
+  1. 失败容忍（滞回）：连续失败达到 MAX_CONSECUTIVE_FAILURES 次才标记不可用，
+     此前沿用设备当前快照继续上报，UI 不会闪烁。可用性由 coordinator.available
+     独立判定，**不向 HA 抛 UpdateFailed**——否则 DataUpdateCoordinator 会再补
+     一条 `Error fetching <name> data`，并且持续离线时每轮都会和我们的日志叠加。
+     不可用只在「刚进入不可用」时记一条 ERROR，持续离线期间降为 DEBUG。
   2. 失败后先用**心跳**（`hack` 通道，与具体控制通道无关）复核可达性：
      心跳通 = 设备在线，失败属于通道/口令问题，日志给出可操作的提示。
   3. 复核时清掉 manager 的设备信息缓存并重新心跳，拿到轮换后的新密码并重试一次
@@ -35,7 +38,7 @@ import asyncio
 import logging
 
 from homeassistant.core import HomeAssistant
-from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, UpdateFailed
+from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
 from pykonkeio import manager as konke_manager
 
@@ -110,6 +113,10 @@ class KonkeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         self.consecutive_failures: int = 0
         self.last_error: str | None = None
         self.last_failure_reachable: bool | None = None
+        # 是否成功刷新过至少一次：决定「从未成功」时是否已可对外报状态
+        self._has_valid_data: bool = False
+        # 本次不可用是否已经记过 ERROR：持续离线期间不重复刷同一条错误
+        self._unavailable_logged: bool = False
         super().__init__(
             hass=hass,
             logger=_LOGGER,
@@ -125,12 +132,10 @@ class KonkeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
     @property
     def available(self) -> bool:
         """统一可用性判定（供各实体直接使用）。
-        - 首轮还没有任何数据时不可用；
+        - 还没有成功刷新过任何数据时不可用；
         - 短暂通信失败不立即置为不可用，避免实体抖动。
         """
-        if self.data is None:
-            return False
-        return self.consecutive_failures < self._max_failures
+        return self._has_valid_data and self.consecutive_failures < self._max_failures
 
     # ------------------------------------------------------------------ 快照
     def _snapshot(self) -> dict[str, Any]:
@@ -282,11 +287,15 @@ class KonkeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             self.consecutive_failures = 0
             self.last_error = None
             self.last_failure_reachable = None
+            self._has_valid_data = True
+            self._unavailable_logged = False
             self._restore_interval()
             data["online"] = True
             return data
 
         # ---- 失败路径 ----
+        # 先取「本次失败前」的可用性：用于识别「刚进入不可用」的切换点（只在那里打一条 ERROR）
+        was_available = self.available
         self.consecutive_failures += 1
         self.last_error = f"{type(error).__name__}: {error}"
         self.last_failure_reachable = reachable
@@ -300,11 +309,9 @@ class KonkeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         else:
             hint = "设备心跳无响应，判定为真离线（检查供电 / Wi-Fi / DHCP 地址是否变化）"
 
-        # 首轮刷新（还没有任何有效数据）不做容忍：直接上报失败。
-        # 此时 self.data 仍为 None，entity.available 为 False（显示不可用），
-        # 由协调器按 scan_interval 自行重试；setup 阶段不会等它（见 __init__.py）。
-        if self.data is not None and self.consecutive_failures < self._max_failures:
-            # 容忍期内：保留上一轮数据语义，标记 degraded，但不影响实体可用性
+        if self._has_valid_data and self.consecutive_failures < self._max_failures:
+            # 容忍期内：保留上一轮数据语义，标记 degraded，不影响实体可用性。
+            # 只在本次失败序列的第一次记一条 warning，后续静默。
             if self.consecutive_failures == 1:
                 _LOGGER.warning(
                     "Konke %s 本次轮询失败（%s）；%s；%s 秒后自动重试",
@@ -317,12 +324,31 @@ class KonkeCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             data["degraded"] = True
             return data
 
-        _LOGGER.error(
-            "Konke %s 连续 %s 次轮询失败，标记为不可用：%s；%s；%s 秒后继续重试",
-            self.name,
-            self.consecutive_failures,
-            self.last_error,
-            hint,
-            self._current_delay,
-        )
-        raise UpdateFailed(f"Konke device update failed: {error}") from error
+        # 已判定不可用。这里**不抛 UpdateFailed**：
+        # - 抛了 HA 的 DataUpdateCoordinator 会再记一条 `Error fetching <name> data: ...`
+        #   （helpers/update_coordinator.py），和本模块的日志重复；
+        # - 实体可用性本来就由 coordinator.available 独立判定，不依赖 last_update_success。
+        # 直接返回带 online=False 的快照，实体经 available 显示不可用，UI 表现不变。
+        data["online"] = False
+        data["degraded"] = True
+        if was_available or not self._unavailable_logged:
+            # 刚进入不可用：记一条 ERROR，本次离线期间不再重复
+            self._unavailable_logged = True
+            _LOGGER.error(
+                "Konke %s 连续 %s 次轮询失败，标记为不可用：%s；%s；%s 秒后继续重试"
+                "（离线期间不再重复记录，恢复时会提示）",
+                self.name,
+                self.consecutive_failures,
+                self.last_error,
+                hint,
+                self._current_delay,
+            )
+        else:
+            _LOGGER.debug(
+                "Konke %s 仍不可用（连续失败 %s 次，%s 秒后继续重试）：%s",
+                self.name,
+                self.consecutive_failures,
+                self._current_delay,
+                self.last_error,
+            )
+        return data
