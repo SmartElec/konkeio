@@ -4,6 +4,8 @@
 
 - 适配设备：light、switch、remote（根据设备型号自动创建）
 - 安装位置：/custom_components/konke/
+- 仓库地址：<https://github.com/SmartElec/konkeio>
+- 基于社区上游 [5high/konke](https://github.com/5high/konke) 与 [parkonha/konke](https://github.com/parkonha/konke) 维护，来源与致谢见文末
 
 ## 功能特性
 - UI 配置新增设备（host、型号）
@@ -14,7 +16,7 @@
 - 选项（Options）提供 scan_interval（设备内部轮询间隔），首次添加设备时按此值下发到设备；后续可在选项中修改（非系统级定时器）。
 - 配置表单阶段进行 IP 格式与设备连通性校验（不可达则阻止提交并提示错误）
 - 配置条目的唯一 ID 使用 host，避免重复添加同一设备
-- 首次加载设备不可达时延迟实体创建（由系统自动重试），避免产生空实体
+- 首次轮询放到后台执行：设备离线时实体立即创建（先显示不可用），不拖慢 HA 启动，设备上线后自动恢复
 - 支持自动发现：无需填写，默认按本机网段（如 `192.168.x.0/24`）自动扫描局域网并识别型号；启用集成时可选择“自动发现”或“手动添加”
 - 兼容与修复：
   行为与兼容性：
@@ -24,15 +26,14 @@
   - 遥控命令格式兼容与容错（num_repeats、delay_secs 默认值；学习命令校验 command_type；兼容仅槽位编号等旧格式）
 
 ## 兼容性与版本支持
-- 已验证版本：Home Assistant 2025.10
+- 已验证版本：Home Assistant 2026.12.4、2025.10
 - 最低支持版本：Home Assistant 2025.9（由于使用 OptionsFlowWithReload 自动重载）
 - 不支持版本：Home Assistant 2025.8 及以下
 
-### 面向 2026 版本的兼容性准备
-- 灯光参数将过渡到以 Kelvin 表示色温，避免使用 `color_temp`（mired），改用 `color_temp_kelvin`，与 Home Assistant 2026.1 的弃用计划对齐。
-- 服务助手（service helpers）不再传递 `hass` 参数，遵循官方弃用路线，兼容 2026.10 的移除计划。
-- 以上为面向未来版本的兼容性说明，便于用户提前调整自动化与脚本。
-- 当前代码已适配上述改动，无需用户侧额外操作。
+### 2026 版本适配说明
+- 灯光参数使用 `color_temp_kelvin`（Kelvin），不再使用 `color_temp`（mired），与 Home Assistant 2026.1 的弃用计划对齐。
+- 服务助手（service helpers）不传递 `hass` 参数，遵循官方弃用路线，兼容 2026.10 的移除计划。
+- 以上改动已完成，并在 Home Assistant 2026.12.4 上实测可用，无需用户侧额外操作。
 
 ## 安装步骤
 1. 将仓库中的 `custom_components/konke/` 整个文件夹复制到 Home Assistant 配置目录的 `custom_components/konke/` 下（Docker 路径通常为 `/config/custom_components/konke/`）。
@@ -132,3 +133,16 @@ data:
   command: ["1001"]    # 学习的槽位编号列表
   timeout: 30           # 可选，默认容错
 ```
+
+## 来源与致谢
+
+本仓库是社区上游工作的延续，历史提交（含原作者署名）原样保留，来源如下：
+
+| 阶段 | 上游仓库 | 贡献 |
+| --- | --- | --- |
+| 原始版本（2020–2022） | [5high/konke](https://github.com/5high/konke)（5high、yww、MemeLin1213 等） | 最初的 YAML 平台版开关 / 灯 / 遥控实现，Apache-2.0 许可 |
+| Config Entry 重写（2025-09/10） | [parkonha/konke](https://github.com/parkonha/konke)（Fork 自 5high/konke） | 改为 UI 配置（Config Entries + Options Flow），新增 `coordinator.py` / `config_flow.py`、局域网自动发现、新版 light / switch / remote 实体 |
+| 本仓库维护（2025-11 起） | SmartElec/konkeio | 稳定性加固（失败容忍、UDP 轮询串行化、口令轮换自愈、首轮刷新后台化、日志收敛）、实体 `ip` 属性等 |
+| 底层通信库 | [jedmeng/python-konkeio](https://github.com/jedmeng/python-konkeio)（`pykonkeio==2.1.7`） | 设备局域网 UDP + AES 协议实现 |
+
+许可：沿用上游 Apache License 2.0，见 [LICENSE](LICENSE)。
