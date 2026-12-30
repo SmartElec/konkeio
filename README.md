@@ -146,3 +146,21 @@ data:
 | 底层通信库 | [jedmeng/python-konkeio](https://github.com/jedmeng/python-konkeio)（`pykonkeio==2.1.7`） | 设备局域网 UDP + AES 协议实现 |
 
 许可：沿用上游 Apache License 2.0，见 [LICENSE](LICENSE)。
+
+## 控客小K mini/mini Pro不拆机刷机
+
+控客官方 App 已关闭。可以把 **控客小K mini / mini pro** 刷成自研固件，继续本地使用。**支持不拆机刷机**，不必开盖、不必接串口。
+
+**刷机后大致能做什么：**
+
+| 能力 | 说明 |
+| --- | --- |
+| 兼容原协议 | 本集成等现有本地控制方式可继续使用 |
+| 设备端 HTTP API | 浏览器 / curl 直接看状态、控继电器、改定时与 MQTT |
+| MQTT + HA 自动发现 | 接入 MQTT（不带 TLS）后，Home Assistant 可自动发现开关（mini pro 另有红外） |
+| 离线定时任务 | 设备侧最多 8 条定时，支持时间自同步，到点自动执行，不依赖手机在线 |
+| mini pro 红外 | 学习 / 发射 / 码表；支持 raw 直发（不写 flash） |
+
+需要代刷可搜闲鱼：**此生不换5310**
+
+> 刷机有变砖风险，请先确认机型与救砖流程；与控客官方无关。
